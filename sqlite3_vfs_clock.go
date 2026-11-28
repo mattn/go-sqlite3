@@ -22,6 +22,7 @@ package sqlite3
 typedef struct clockVfs {
   sqlite3_vfs base;      // Must be first, SQLite is given a pointer to it.
   sqlite3_vfs *orig;     // The VFS which does the real work.
+  sqlite3_mutex *mu;     // Guards pinned.
   sqlite3_int64 pinned;  // Julian day number in milliseconds, 0 if not pinned.
 } clockVfs;
 
@@ -71,7 +72,13 @@ static const char *clockNextSystemCall(sqlite3_vfs *p, const char *zName) {
 }
 
 static int clockCurrentTimeInt64(sqlite3_vfs *p, sqlite3_int64 *piNow) {
-  sqlite3_int64 pinned = __atomic_load_n(&((clockVfs*)p)->pinned, __ATOMIC_SEQ_CST);
+  // A mutex, not a 64-bit atomic, guards pinned. Some 32-bit targets, such
+  // as MIPS32 and ARMv5, have no native 64-bit atomics, and GCC then emits
+  // calls to libatomic, which would become a link and run-time dependency.
+  clockVfs *v = (clockVfs*)p;
+  sqlite3_mutex_enter(v->mu);
+  sqlite3_int64 pinned = v->pinned;
+  sqlite3_mutex_leave(v->mu);
   if (pinned != 0) {
     *piNow = pinned;
     return SQLITE_OK;
@@ -106,6 +113,11 @@ static int clockVfsRegister(const char *zName, clockVfs **ppOut) {
     return SQLITE_NOMEM;
   }
   memset(v, 0, sizeof(clockVfs));
+  v->mu = sqlite3_mutex_alloc(SQLITE_MUTEX_FAST);
+  if (v->mu == 0) {
+    free(v);
+    return SQLITE_NOMEM;
+  }
   v->orig = orig;
   v->base.iVersion = orig->iVersion > 3 ? 3 : orig->iVersion;
   v->base.szOsFile = orig->szOsFile;
@@ -136,6 +148,7 @@ static int clockVfsRegister(const char *zName, clockVfs **ppOut) {
 
   int rc = sqlite3_vfs_register(&v->base, 0);
   if (rc != SQLITE_OK) {
+    sqlite3_mutex_free(v->mu);
     free(v);
     return rc;
   }
@@ -146,13 +159,16 @@ static int clockVfsRegister(const char *zName, clockVfs **ppOut) {
 static int clockVfsUnregister(clockVfs *v) {
   int rc = sqlite3_vfs_unregister(&v->base);
   if (rc == SQLITE_OK) {
+    sqlite3_mutex_free(v->mu);
     free(v);
   }
   return rc;
 }
 
 static void clockVfsPin(clockVfs *v, sqlite3_int64 julianMs) {
-  __atomic_store_n(&v->pinned, julianMs, __ATOMIC_SEQ_CST);
+  sqlite3_mutex_enter(v->mu);
+  v->pinned = julianMs;
+  sqlite3_mutex_leave(v->mu);
 }
 */
 import "C"
