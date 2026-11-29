@@ -10,8 +10,11 @@ import (
 	"database/sql"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/rqlite/go-sqlite3/internal/vfstest"
 )
 
 // mustRegisterClockVFS registers a ClockVFS named after the test, and
@@ -298,5 +301,91 @@ func Test_ClockVFS_Register(t *testing.T) {
 	}
 	if err := vfs.Unregister(); err != nil {
 		t.Fatalf("failed to unregister VFS: %s", err)
+	}
+}
+
+func Test_ClockVFS_OptionalCallbacks(t *testing.T) {
+	for _, version := range []int{1, 2, 3} {
+		for _, omitOptional := range []bool{false, true} {
+			t.Run(fmt.Sprintf("version=%d/omit=%t", version, omitOptional), func(t *testing.T) {
+				restore, want, err := vfstest.RegisterDefault(version, omitOptional)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(restore)
+				vfs := mustRegisterClockVFS(t, "")
+				got, err := vfstest.OptionalCallbacks(vfs.Name())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got != want {
+					t.Fatalf("optional callback mask = %#x, want %#x", got, want)
+				}
+
+				db := mustOpenWithVFS(t, mustTempDB(t), vfs.Name())
+				before := time.Now().Unix()
+				var now int64
+				if err := db.QueryRow(`SELECT unixepoch()`).Scan(&now); err != nil {
+					t.Fatal(err)
+				}
+				if after := time.Now().Unix(); now < before || now > after {
+					t.Fatalf("system time = %d, want between %d and %d", now, before, after)
+				}
+				vfs.Pin(time.Date(2001, 2, 3, 4, 5, 6, 0, time.UTC))
+				if got := queryString(t, db, `SELECT datetime()`); got != "2001-02-03 04:05:06" {
+					t.Fatalf("pinned time = %q", got)
+				}
+
+				// An open error must remain an error even without xGetLastError.
+				path := filepath.Join(t.TempDir(), "missing", "db.sqlite")
+				badDB, err := sql.Open("sqlite3", "file:"+path+"?vfs="+vfs.Name())
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { badDB.Close() })
+				if err := badDB.Ping(); err == nil {
+					t.Fatal("expected an error opening a nonexistent directory")
+				}
+			})
+		}
+	}
+}
+
+func Test_ClockVFS_ConcurrentRegister(t *testing.T) {
+	const workers = 32
+	for round := 0; round < 128; round++ {
+		name := fmt.Sprintf("clock-%s-%d", t.Name(), round)
+		start := make(chan struct{})
+		type result struct {
+			vfs *ClockVFS
+			err error
+		}
+		results := make(chan result, workers)
+		for i := 0; i < workers; i++ {
+			go func() {
+				<-start
+				vfs, err := RegisterClockVFS(name)
+				results <- result{vfs, err}
+			}()
+		}
+		close(start)
+		var registered []*ClockVFS
+		for i := 0; i < workers; i++ {
+			r := <-results
+			if r.err == nil {
+				registered = append(registered, r.vfs)
+			} else if want := fmt.Sprintf("VFS %q is already registered", name); r.err.Error() != want {
+				t.Errorf("round %d: registration error = %v, want %q", round, r.err, want)
+			}
+		}
+		// Keep the successful registration alive until every contender finishes.
+		for _, vfs := range registered {
+			if err := vfs.Unregister(); err != nil {
+				t.Errorf("round %d: unregister: %v", round, err)
+			}
+		}
+		if len(registered) != 1 {
+			t.Fatalf("round %d: %d registrations succeeded, want 1", round, len(registered))
+		}
 	}
 }

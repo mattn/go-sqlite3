@@ -127,24 +127,25 @@ static int clockVfsRegister(const char *zName, clockVfs **ppOut) {
   v->base.xDelete = clockDelete;
   v->base.xAccess = clockAccess;
   v->base.xFullPathname = clockFullPathname;
-  v->base.xDlOpen = clockDlOpen;
-  v->base.xDlError = clockDlError;
-  v->base.xDlSym = clockDlSym;
-  v->base.xDlClose = clockDlClose;
+  v->base.xDlOpen = orig->xDlOpen ? clockDlOpen : 0;
+  v->base.xDlError = orig->xDlError ? clockDlError : 0;
+  v->base.xDlSym = orig->xDlSym ? clockDlSym : 0;
+  v->base.xDlClose = orig->xDlClose ? clockDlClose : 0;
   v->base.xRandomness = clockRandomness;
   v->base.xSleep = clockSleep;
   v->base.xCurrentTime = clockCurrentTime;
-  v->base.xGetLastError = clockGetLastError;
-  // SQLite only uses the following if iVersion says they are present, so
-  // they are always set here. The time is the exception, as it is always
-  // available from this VFS whatever the underlying VFS offers.
+  v->base.xGetLastError = orig->xGetLastError ? clockGetLastError : 0;
+  // The clock supplies an integer time even when the underlying VFS does not.
   v->base.xCurrentTimeInt64 = clockCurrentTimeInt64;
   if (v->base.iVersion < 2) {
     v->base.iVersion = 2;
   }
-  v->base.xSetSystemCall = clockSetSystemCall;
-  v->base.xGetSystemCall = clockGetSystemCall;
-  v->base.xNextSystemCall = clockNextSystemCall;
+  // Version 3 permits any of these optional methods to be absent.
+  if (orig->iVersion >= 3) {
+    v->base.xSetSystemCall = orig->xSetSystemCall ? clockSetSystemCall : 0;
+    v->base.xGetSystemCall = orig->xGetSystemCall ? clockGetSystemCall : 0;
+    v->base.xNextSystemCall = orig->xNextSystemCall ? clockNextSystemCall : 0;
+  }
 
   int rc = sqlite3_vfs_register(&v->base, 0);
   if (rc != SQLITE_OK) {
@@ -175,12 +176,17 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 	"unsafe"
 )
 
 // julianEpochMs is the Julian day number of the Unix epoch, in milliseconds.
 const julianEpochMs = 210866760000000
+
+// SQLite serializes individual VFS registry calls, but checking a name and
+// registering it must also be serialized across RegisterClockVFS calls.
+var clockVFSRegistryMu sync.Mutex
 
 // ClockVFS is a SQLite VFS which can be told what the current time is.
 //
@@ -206,6 +212,8 @@ func RegisterClockVFS(name string) (*ClockVFS, error) {
 	if name == "" {
 		return nil, errors.New("VFS name is empty")
 	}
+	clockVFSRegistryMu.Lock()
+	defer clockVFSRegistryMu.Unlock()
 	if rc := C.sqlite3_initialize(); rc != C.SQLITE_OK {
 		return nil, Error{Code: ErrNo(rc)}
 	}
