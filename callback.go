@@ -106,6 +106,15 @@ func authorizerTrampoline(handle unsafe.Pointer, op C.int, arg1 *C.char, arg2 *C
 	return C.int(callback(int(op), C.GoString(arg1), C.GoString(arg2), C.GoString(arg3)))
 }
 
+//export busyHandlerTrampoline
+func busyHandlerTrampoline(handle unsafe.Pointer, count C.int) C.int {
+	callback := lookupHandle(handle).(func(int) bool)
+	if callback(int(count)) {
+		return 1
+	}
+	return 0
+}
+
 //export preUpdateHookTrampoline
 func preUpdateHookTrampoline(handle unsafe.Pointer, dbHandle uintptr, op C.int, db *C.char, table *C.char, oldrowid int64, newrowid int64) {
 	hval := lookupHandleVal(handle)
