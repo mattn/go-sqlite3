@@ -353,6 +353,7 @@ void rollbackHookTrampoline(void*);
 void updateHookTrampoline(void*, int, char*, char*, sqlite3_int64);
 
 int authorizerTrampoline(void*, int, char*, char*, char*, char*);
+int busyHandlerTrampoline(void*, int);
 
 #ifdef SQLITE_LIMIT_WORKER_THREADS
 # define _SQLITE_HAS_LIMIT
@@ -566,6 +567,11 @@ type SQLiteConn struct {
 	// takes c.mu, so holding c.mu here would invert the lock order.
 	authorizerMu     sync.Mutex
 	authorizerHandle unsafe.Pointer
+	// busyHandlerMu guards busyHandlerHandle, mirroring authorizerMu: the
+	// busy handler is invoked while SQLite holds the database mutex, so it
+	// must never take c.mu.
+	busyHandlerMu     sync.Mutex
+	busyHandlerHandle unsafe.Pointer
 	// Prepared-statement cache. The slice is allocated at Open with a
 	// fixed capacity equal to the configured cache size; cap bounds the
 	// cache, len is the live count, and entries are ordered LRU-first
@@ -897,6 +903,39 @@ func (c *SQLiteConn) RegisterAuthorizer(callback func(int, string, string, strin
 	// SQLite no longer uses the previous callback after replacing it.
 	deleteHandle(c.authorizerHandle)
 	c.authorizerHandle = handle
+}
+
+// RegisterBusyHandler registers a callback to handle SQLITE_BUSY errors,
+// backed by sqlite3_busy_handler. See https://www.sqlite.org/c3ref/busy_handler.html.
+//
+// The callback receives the number of times the busy handler has been
+// invoked previously for the same locking event and must return true to
+// retry the operation or false to give up (in which case SQLite returns
+// SQLITE_BUSY). Passing a nil callback removes any previously registered
+// busy handler. The call is a no-op once the connection has been closed.
+//
+// Registering a busy handler overrides any timeout previously set through
+// the _busy_timeout/_timeout DSN parameter.
+func (c *SQLiteConn) RegisterBusyHandler(callback func(count int) bool) {
+	if !c.dbConnOpen() {
+		return
+	}
+	c.busyHandlerMu.Lock()
+	defer c.busyHandlerMu.Unlock()
+
+	var handle unsafe.Pointer
+	var trampoline *[0]byte
+	if callback != nil {
+		handle = newHandle(c, callback)
+		trampoline = (*[0]byte)(C.busyHandlerTrampoline)
+	}
+	if C.sqlite3_busy_handler(c.db, trampoline, handle) != C.SQLITE_OK {
+		deleteHandle(handle)
+		return
+	}
+	// SQLite no longer uses the previous callback after replacing it.
+	deleteHandle(c.busyHandlerHandle)
+	c.busyHandlerHandle = handle
 }
 
 // RegisterFunc makes a Go function available as a SQLite function.
@@ -2141,6 +2180,10 @@ func (c *SQLiteConn) Close() error {
 	c.authorizerMu.Lock()
 	c.authorizerHandle = nil
 	c.authorizerMu.Unlock()
+	// Lock order is c.mu -> busyHandlerMu; RegisterBusyHandler never takes c.mu.
+	c.busyHandlerMu.Lock()
+	c.busyHandlerHandle = nil
+	c.busyHandlerMu.Unlock()
 	c.db = nil
 	return nil
 }
