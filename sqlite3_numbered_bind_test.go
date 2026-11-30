@@ -296,6 +296,64 @@ func TestAnonymousParamsIgnoreQuotedQuestionMarks(t *testing.T) {
 	}
 }
 
+// SQLite reads "$" inside an unquoted identifier, and "::" inside a "$"
+// parameter, as part of the same token, so neither may advance the anonymous
+// index of a following "?".
+func TestAnonymousParamsIgnoreIdentifierAndNamespaceTokens(t *testing.T) {
+	for _, tc := range []struct {
+		sql  string
+		want []int
+	}{
+		{`INSERT INTO t(a, b) SELECT :x AS value$tag, ?`, []int{2}},
+		{`INSERT INTO t(a, b) VALUES ($x::y, ?)`, []int{2}},
+		{`INSERT INTO t(a, b) VALUES (:é + :ø, ?)`, []int{3}},
+	} {
+		got := statementAnonymousParams(tc.sql)
+		if len(got) != len(tc.want) {
+			t.Fatalf("%q: got %v, want %v", tc.sql, got, tc.want)
+		}
+		for _, idx := range tc.want {
+			if !got[idx] {
+				t.Fatalf("%q: index %d is not marked anonymous, got %v", tc.sql, idx, got)
+			}
+		}
+	}
+}
+
+func TestAnonymousPlaceholderBindsAfterIdentifierAndNamespaceTokens(t *testing.T) {
+	for _, tc := range []struct {
+		query string
+		args  []any
+		want  [2]int64
+	}{
+		{`INSERT INTO t(a, b) SELECT :x AS value$tag, ?`, []any{int64(10), int64(11)}, [2]int64{10, 11}},
+		{`INSERT INTO t(a, b) VALUES ($x::y, ?)`, []any{int64(20), int64(21)}, [2]int64{20, 21}},
+		{`INSERT INTO t(a, b) VALUES (:é + :ø, ?)`, []any{int64(10), int64(20), int64(30)}, [2]int64{30, 30}},
+	} {
+		db := openBindReuseDB(t)
+		if _, err := db.Exec(tc.query, tc.args...); err != nil {
+			t.Fatalf("%s: %v", tc.query, err)
+		}
+		assertRows(t, db, [][2]int64{tc.want})
+		db.Close()
+	}
+}
+
+// A named Go argument belongs to the placeholder with that name, so an
+// anonymous "?" must not consume it and bind the same value twice.
+func TestAnonymousPlaceholderRejectsNamedArg(t *testing.T) {
+	db := openBindReuseDB(t)
+	_, err := db.Exec(`INSERT INTO t(a, b) VALUES (?, :a)`, sql.Named("a", int64(1)), int64(2))
+	if err == nil || !strings.Contains(err.Error(), "anonymous placeholder") {
+		t.Fatalf("expected an anonymous-placeholder error, got %v", err)
+	}
+
+	if _, err := db.Exec(`INSERT INTO t(a, b) VALUES (?, :a)`, int64(2), sql.Named("a", int64(1))); err != nil {
+		t.Fatal(err)
+	}
+	assertRows(t, db, [][2]int64{{2, 1}})
+}
+
 func TestStatementAnonymousParams(t *testing.T) {
 	for _, tc := range []struct {
 		sql  string

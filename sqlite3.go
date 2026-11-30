@@ -2547,6 +2547,14 @@ func statementAnonymousParams(sql string) map[int]bool {
 	named := make(map[string]int)
 	next := 0
 	for i := 0; i < len(sql); i++ {
+		// An unquoted identifier is one token even when it contains "$", so a
+		// name such as "value$tag" does not start a "$tag" parameter.
+		if isIdentStartByte(sql[i]) {
+			for i+1 < len(sql) && isIdentByte(sql[i+1]) {
+				i++
+			}
+			continue
+		}
 		switch sql[i] {
 		case '\'', '"', '`':
 			// String literal or quoted identifier; a doubled quote escapes it.
@@ -2600,6 +2608,14 @@ func statementAnonymousParams(sql string) map[int]bool {
 			if j == i+1 {
 				continue
 			}
+			// A "$" parameter may carry "::"-separated namespace parts, which
+			// belong to the same token (and to a different parameter).
+			if sql[i] == '$' {
+				for j+2 < len(sql) && sql[j] == ':' && sql[j+1] == ':' && isParamNameByte(sql[j+2]) {
+					for j += 2; j < len(sql) && isParamNameByte(sql[j]); j++ {
+					}
+				}
+			}
 			if name := sql[i:j]; named[name] == 0 {
 				next++
 				named[name] = next
@@ -2610,8 +2626,20 @@ func statementAnonymousParams(sql string) map[int]bool {
 	return anonymous
 }
 
+// SQLite takes parameter names from the UTF-8 bytes above 0x7f as well, so the
+// check is on bytes rather than on ASCII letters alone.
 func isParamNameByte(c byte) bool {
-	return c == '_' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+	return c == '_' || c == '$' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 0x80
+}
+
+// A byte that can begin an unquoted identifier. Identifiers may also contain
+// "$" and digits, which a parameter prefix may not.
+func isIdentStartByte(c byte) bool {
+	return c == '_' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= 0x80
+}
+
+func isIdentByte(c byte) bool {
+	return isIdentStartByte(c) || c == '$' || c >= '0' && c <= '9'
 }
 
 // anonymousParamIndices returns the cached plain-"?" indices of the statement.
@@ -2679,6 +2707,12 @@ func (s *SQLiteStmt) stmtArgsFromBind(args []driver.NamedValue, precedingCount i
 				got = 0
 			}
 			return driver.NamedValue{}, fmt.Errorf("not enough args to execute query: want %d got %d", na, got)
+		}
+		// A named Go argument belongs to the placeholder with that name; taking
+		// it here would bind the same value to two placeholders and drop the
+		// argument meant for the anonymous one.
+		if name := args[goOrdinal-1].Name; name != "" {
+			return driver.NamedValue{}, fmt.Errorf("sqlite3: cannot use the named argument %q for the anonymous placeholder at index %d", name, i)
 		}
 		return driver.NamedValue{Ordinal: i, Value: args[goOrdinal-1].Value}, nil
 	}
