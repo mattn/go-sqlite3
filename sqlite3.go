@@ -2276,7 +2276,13 @@ func (c *SQLiteConn) prepareWithCache(ctx context.Context, query string) (driver
 		return nil, err
 	}
 	ss := stmt.(*SQLiteStmt)
-	if ss.t == "" && c.stmtCacheEnabled {
+	// Only cache read-only statements. SQLite compiles foreign key checks
+	// into a write statement using the foreign_keys and defer_foreign_keys
+	// settings in force at prepare time, and does not re-evaluate them when
+	// a "PRAGMA foreign_keys" statement is prepared but never stepped, or
+	// when defer_foreign_keys resets at the end of a transaction. Reusing a
+	// cached write statement could therefore skip a foreign key check.
+	if ss.t == "" && c.stmtCacheEnabled && ss.Readonly() {
 		ss.cacheKey = query
 	}
 	return ss, nil
