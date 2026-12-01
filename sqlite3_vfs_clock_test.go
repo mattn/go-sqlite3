@@ -17,62 +17,6 @@ import (
 	"github.com/rqlite/go-sqlite3/internal/vfstest"
 )
 
-// mustRegisterClockVFS registers a ClockVFS named after the test, and
-// unregisters it when the test completes.
-func mustRegisterClockVFS(t *testing.T, suffix string) *ClockVFS {
-	t.Helper()
-	vfs, err := RegisterClockVFS("clock-" + t.Name() + suffix)
-	if err != nil {
-		t.Fatalf("failed to register VFS: %s", err)
-	}
-	t.Cleanup(func() {
-		if err := vfs.Unregister(); err != nil {
-			t.Errorf("failed to unregister VFS: %s", err)
-		}
-	})
-	return vfs
-}
-
-// mustOpenWithVFS opens the database at path with the named VFS, or with the
-// default VFS if name is empty. The database is closed when the test
-// completes, before any VFS registered earlier in the test is unregistered.
-func mustOpenWithVFS(t *testing.T, path, name string) *sql.DB {
-	t.Helper()
-	dsn := "file:" + path
-	if name != "" {
-		dsn += "?vfs=" + name
-	}
-	db, err := sql.Open("sqlite3", dsn)
-	if err != nil {
-		t.Fatalf("failed to open database: %s", err)
-	}
-	t.Cleanup(func() { db.Close() })
-	if err := db.Ping(); err != nil {
-		t.Fatalf("failed to ping database: %s", err)
-	}
-	return db
-}
-
-func mustTempDB(t *testing.T) string {
-	t.Helper()
-	path := TempFilename(t)
-	t.Cleanup(func() {
-		os.Remove(path)
-		os.Remove(path + "-wal")
-		os.Remove(path + "-shm")
-	})
-	return path
-}
-
-func queryString(t *testing.T, db *sql.DB, query string, args ...any) string {
-	t.Helper()
-	var s string
-	if err := db.QueryRow(query, args...).Scan(&s); err != nil {
-		t.Fatalf("failed to query %q: %s", query, err)
-	}
-	return s
-}
-
 // Test_ClockVFS_Pinned tests that every way SQLite has of asking for the
 // current time returns the pinned time.
 func Test_ClockVFS_Pinned(t *testing.T) {
@@ -388,4 +332,60 @@ func Test_ClockVFS_ConcurrentRegister(t *testing.T) {
 			t.Fatalf("round %d: %d registrations succeeded, want 1", round, len(registered))
 		}
 	}
+}
+
+// mustRegisterClockVFS registers a ClockVFS named after the test, and
+// unregisters it when the test completes.
+func mustRegisterClockVFS(t *testing.T, suffix string) *ClockVFS {
+	t.Helper()
+	vfs, err := RegisterClockVFS("clock-" + t.Name() + suffix)
+	if err != nil {
+		t.Fatalf("failed to register VFS: %s", err)
+	}
+	t.Cleanup(func() {
+		if err := vfs.Unregister(); err != nil {
+			t.Errorf("failed to unregister VFS: %s", err)
+		}
+	})
+	return vfs
+}
+
+// mustOpenWithVFS opens the database at path with the named VFS, or with the
+// default VFS if name is empty. The database is closed when the test
+// completes, before any VFS registered earlier in the test is unregistered.
+func mustOpenWithVFS(t *testing.T, path, name string) *sql.DB {
+	t.Helper()
+	dsn := "file:" + path
+	if name != "" {
+		dsn += "?vfs=" + name
+	}
+	db, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		t.Fatalf("failed to open database: %s", err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if err := db.Ping(); err != nil {
+		t.Fatalf("failed to ping database: %s", err)
+	}
+	return db
+}
+
+func mustTempDB(t *testing.T) string {
+	t.Helper()
+	path := TempFilename(t)
+	t.Cleanup(func() {
+		os.Remove(path)
+		os.Remove(path + "-wal")
+		os.Remove(path + "-shm")
+	})
+	return path
+}
+
+func queryString(t *testing.T, db *sql.DB, query string, args ...any) string {
+	t.Helper()
+	var s string
+	if err := db.QueryRow(query, args...).Scan(&s); err != nil {
+		t.Fatalf("failed to query %q: %s", query, err)
+	}
+	return s
 }
