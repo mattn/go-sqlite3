@@ -10,8 +10,10 @@ package sqlite3
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -301,6 +303,114 @@ func TestStmtCacheInTransaction(t *testing.T) {
 	}
 	if want := []string{"a", "b"}; !reflect.DeepEqual(cols, want) {
 		t.Fatalf("columns after commit: got %v, want %v", cols, want)
+	}
+}
+
+// TestStmtCacheForeignKeys verifies that turning the statement cache on does
+// not let a write skip a foreign key check (issue #1478). SQLite compiles
+// foreign_keys and defer_foreign_keys into a write statement at prepare time
+// and does not expire that statement when the setting later changes. With the
+// cache on, both writes below must fail the same way they do with it off, and
+// a write must not occupy a cache slot that a SELECT does.
+func TestStmtCacheForeignKeys(t *testing.T) {
+	for _, cache := range []int{0, 16} {
+		t.Run(fmt.Sprintf("defer_foreign_keys/cache=%d", cache), func(t *testing.T) {
+			c := openStmtCacheConn(t, cache)
+			mustExecConn(t, c, `PRAGMA foreign_keys=ON; CREATE TABLE t(id INTEGER PRIMARY KEY, p REFERENCES t(id) ON DELETE RESTRICT)`)
+			mustExecConn(t, c, `INSERT INTO t VALUES (1, NULL), (2, 1)`)
+			mustExecConn(t, c, `PRAGMA defer_foreign_keys=ON`)
+			// Prepared while defer_foreign_keys is on. Both rows go away in
+			// this statement, so the deferred check passes.
+			mustExecConn(t, c, `DELETE FROM t WHERE id >= ?`, 0)
+			mustExecConn(t, c, `INSERT INTO t VALUES (1, NULL), (2, 1)`)
+			// SQLite turns defer_foreign_keys off at commit. ON DELETE
+			// RESTRICT must refuse the same DELETE the second time.
+			_, err := c.ExecContext(context.Background(), `DELETE FROM t WHERE id >= ?`, 0)
+			if err == nil || !strings.Contains(err.Error(), "FOREIGN KEY constraint failed") {
+				t.Fatalf("cache=%d: second DELETE error = %v, want FOREIGN KEY constraint failed", cache, err)
+			}
+		})
+
+		t.Run(fmt.Sprintf("prepared_foreign_keys/cache=%d", cache), func(t *testing.T) {
+			c := openStmtCacheConn(t, cache)
+			mustExecConn(t, c, `PRAGMA foreign_keys=OFF; CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE child(pid REFERENCES p(id))`)
+			mustExecConn(t, c, `INSERT INTO child VALUES (?)`, 11)
+			// Preparing the PRAGMA turns foreign_keys on for statements
+			// prepared after it. Only stepping the PRAGMA expires statements
+			// prepared before it, so close it unstepped.
+			s, err := c.PrepareContext(context.Background(), `PRAGMA foreign_keys=ON`)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			_, err = c.ExecContext(context.Background(), `INSERT INTO child VALUES (?)`, 22)
+			if err == nil || !strings.Contains(err.Error(), "FOREIGN KEY constraint failed") {
+				t.Fatalf("cache=%d: second INSERT error = %v, want FOREIGN KEY constraint failed", cache, err)
+			}
+		})
+	}
+
+	t.Run("readonly", func(t *testing.T) {
+		d := SQLiteDriver{}
+		conn, err := d.Open(":memory:?_stmt_cache_size=4")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		c := conn.(*SQLiteConn)
+		if !c.stmtCacheEnabled {
+			t.Skip("statement cache disabled on this SQLite runtime")
+		}
+		if _, err := c.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY)", nil); err != nil {
+			t.Fatal(err)
+		}
+		ctx := context.Background()
+		prepareAndClose := func(q string) {
+			t.Helper()
+			stmt, err := c.prepareWithCache(ctx, q)
+			if err != nil {
+				t.Fatalf("prepareWithCache(%q): %v", q, err)
+			}
+			if err := stmt.Close(); err != nil {
+				t.Fatalf("Close(%q): %v", q, err)
+			}
+		}
+		const sel = "SELECT id FROM t"
+		const ins = "INSERT INTO t (id) VALUES (?)"
+		const del = "DELETE FROM t WHERE id = ?"
+		prepareAndClose(sel)
+		prepareAndClose(ins)
+		prepareAndClose(del)
+		if cacheCount(c, sel) != 1 {
+			t.Fatalf("SELECT should be cached, got %#v", cacheKeys(c))
+		}
+		if cacheCount(c, ins) != 0 || cacheCount(c, del) != 0 {
+			t.Fatalf("write statements should not be cached, got %#v", cacheKeys(c))
+		}
+	})
+}
+
+func openStmtCacheConn(t *testing.T, cache int) *sql.Conn {
+	t.Helper()
+	db, err := sql.Open("sqlite3", fmt.Sprintf(":memory:?_stmt_cache_size=%d", cache))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	c, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	return c
+}
+
+func mustExecConn(t *testing.T, c *sql.Conn, query string, args ...any) {
+	t.Helper()
+	if _, err := c.ExecContext(context.Background(), query, args...); err != nil {
+		t.Fatalf("%s: %v", query, err)
 	}
 }
 
