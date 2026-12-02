@@ -29,6 +29,12 @@ static int testCurrentTime(sqlite3_vfs *p, double *now) {
   return orig->xCurrentTime(orig, now);
 }
 
+static int failingCurrentTime(sqlite3_vfs *p, double *now) {
+  (void)p;
+  (void)now;
+  return SQLITE_IOERR;
+}
+
 static unsigned int optionalCallbacks(sqlite3_vfs *v) {
   unsigned int mask = 0;
   if (v->xDlOpen) mask |= 1;
@@ -41,10 +47,11 @@ static unsigned int optionalCallbacks(sqlite3_vfs *v) {
     if (v->xGetSystemCall) mask |= 64;
     if (v->xNextSystemCall) mask |= 128;
   }
+  if (v->xDelete) mask |= 256;
   return mask;
 }
 
-static int registerTestVfs(int version, int omitOptional, testVfs **out) {
+static int registerTestVfs(int version, int omitOptional, int timeMode, testVfs **out) {
   int rc = sqlite3_initialize();
   if (rc != SQLITE_OK) return rc;
   testVfs *v = (testVfs*)malloc(sizeof(testVfs));
@@ -58,8 +65,17 @@ static int registerTestVfs(int version, int omitOptional, testVfs **out) {
   v->base.iVersion = version;
   v->base.zName = "clock-vfs-test-parent";
   v->base.pNext = 0;
-  v->base.xCurrentTime = testCurrentTime;
+  if (timeMode == 1) {
+    v->base.xCurrentTime = failingCurrentTime;
+    v->base.xCurrentTimeInt64 = 0;
+  } else if (timeMode == 2) {
+    v->base.xCurrentTime = 0;
+    v->base.xCurrentTimeInt64 = 0;
+  } else {
+    v->base.xCurrentTime = testCurrentTime;
+  }
   if (omitOptional) {
+    v->base.xDelete = 0;
     v->base.xDlOpen = 0;
     v->base.xDlError = 0;
     v->base.xDlSym = 0;
@@ -83,6 +99,14 @@ static void unregisterTestVfs(testVfs *v) {
   sqlite3_vfs_unregister(&v->base);
   free(v);
 }
+
+static int callCurrentTimeInt64(sqlite3_vfs *v, sqlite3_int64 *out) {
+  return v->xCurrentTimeInt64(v, out);
+}
+
+static int callCurrentTime(sqlite3_vfs *v, double *out) {
+  return v->xCurrentTime(v, out);
+}
 */
 import "C"
 
@@ -96,12 +120,30 @@ import (
 // all connections and wrappers using it before calling restore. Tests using
 // this fixture must not run in parallel because the default VFS is global.
 func RegisterDefault(version int, omitOptional bool) (restore func(), callbacks uint32, err error) {
+	return registerDefault(version, omitOptional, 0)
+}
+
+// RegisterFailingTimeDefault installs a v1 default VFS whose xCurrentTime
+// returns SQLITE_IOERR without modifying its output parameter.
+func RegisterFailingTimeDefault() (restore func(), err error) {
+	restore, _, err = registerDefault(1, false, 1)
+	return restore, err
+}
+
+// RegisterNoTimeDefault installs a v2 default VFS with neither
+// xCurrentTimeInt64 nor xCurrentTime.
+func RegisterNoTimeDefault() (restore func(), err error) {
+	restore, _, err = registerDefault(2, false, 2)
+	return restore, err
+}
+
+func registerDefault(version int, omitOptional bool, timeMode int) (restore func(), callbacks uint32, err error) {
 	var omit C.int
 	if omitOptional {
 		omit = 1
 	}
 	var v *C.testVfs
-	if rc := C.registerTestVfs(C.int(version), omit, &v); rc != C.SQLITE_OK {
+	if rc := C.registerTestVfs(C.int(version), omit, C.int(timeMode), &v); rc != C.SQLITE_OK {
 		return nil, 0, fmt.Errorf("register test VFS: SQLite error %d", int(rc))
 	}
 	return func() { C.unregisterTestVfs(v) }, uint32(C.optionalCallbacks(&v.base)), nil
@@ -117,4 +159,34 @@ func OptionalCallbacks(name string) (uint32, error) {
 		return 0, fmt.Errorf("VFS %q is not registered", name)
 	}
 	return uint32(C.optionalCallbacks(v)), nil
+}
+
+// CurrentTimeInt64 invokes xCurrentTimeInt64 on the named VFS, initializing
+// the output variable to sentinel beforehand and returning both the SQLite
+// result code and the resulting output value.
+func CurrentTimeInt64(name string, sentinel int64) (int, int64, error) {
+	cname := C.CString(name)
+	defer C.free(unsafe.Pointer(cname))
+	v := C.sqlite3_vfs_find(cname)
+	if v == nil {
+		return 0, 0, fmt.Errorf("VFS %q is not registered", name)
+	}
+	out := C.sqlite3_int64(sentinel)
+	rc := C.callCurrentTimeInt64(v, &out)
+	return int(rc), int64(out), nil
+}
+
+// CurrentTime invokes xCurrentTime on the named VFS, initializing the output
+// variable to sentinel beforehand and returning both the SQLite result code
+// and the resulting output value.
+func CurrentTime(name string, sentinel float64) (int, float64, error) {
+	cname := C.CString(name)
+	defer C.free(unsafe.Pointer(cname))
+	v := C.sqlite3_vfs_find(cname)
+	if v == nil {
+		return 0, 0, fmt.Errorf("VFS %q is not registered", name)
+	}
+	out := C.double(sentinel)
+	rc := C.callCurrentTime(v, &out)
+	return int(rc), float64(out), nil
 }

@@ -266,7 +266,10 @@ func Test_ClockVFS_OptionalCallbacks(t *testing.T) {
 					t.Fatalf("optional callback mask = %#x, want %#x", got, want)
 				}
 
-				db := mustOpenWithVFS(t, mustTempDB(t), vfs.Name())
+				db := mustOpenWithVFS(t, filepath.Join(t.TempDir(), "db.sqlite"), vfs.Name())
+				if _, err := db.Exec(`CREATE TABLE t (x INTEGER)`); err != nil {
+					t.Fatalf("write transaction failed: %v", err)
+				}
 				before := time.Now().Unix()
 				var now int64
 				if err := db.QueryRow(`SELECT unixepoch()`).Scan(&now); err != nil {
@@ -292,6 +295,61 @@ func Test_ClockVFS_OptionalCallbacks(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func Test_ClockVFS_CurrentTimeErrors(t *testing.T) {
+	tests := []struct {
+		name     string
+		register func() (func(), error)
+		wantRC   int
+	}{
+		{
+			name:     "xCurrentTime error",
+			register: vfstest.RegisterFailingTimeDefault,
+			wantRC:   int(ErrIoErr),
+		},
+		{
+			name:     "missing time callbacks",
+			register: vfstest.RegisterNoTimeDefault,
+			wantRC:   int(ErrError),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			restore, err := tt.register()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(restore)
+
+			vfs := mustRegisterClockVFS(t, "")
+
+			const sentinelInt64 int64 = 123456789
+			rc, gotInt64, err := vfstest.CurrentTimeInt64(vfs.Name(), sentinelInt64)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rc != tt.wantRC {
+				t.Fatalf("xCurrentTimeInt64 rc = %d, want %d", rc, tt.wantRC)
+			}
+			if gotInt64 != sentinelInt64 {
+				t.Fatalf("xCurrentTimeInt64 modified output on error: got %d, want %d", gotInt64, sentinelInt64)
+			}
+
+			const sentinelFloat float64 = 42.25
+			rc, gotFloat, err := vfstest.CurrentTime(vfs.Name(), sentinelFloat)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if rc != tt.wantRC {
+				t.Fatalf("xCurrentTime rc = %d, want %d", rc, tt.wantRC)
+			}
+			if gotFloat != sentinelFloat {
+				t.Fatalf("xCurrentTime modified output on error: got %v, want %v", gotFloat, sentinelFloat)
+			}
+		})
 	}
 }
 

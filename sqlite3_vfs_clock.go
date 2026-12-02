@@ -86,15 +86,22 @@ static int clockCurrentTimeInt64(sqlite3_vfs *p, sqlite3_int64 *piNow) {
   if (ORIG(p)->iVersion >= 2 && ORIG(p)->xCurrentTimeInt64) {
     return ORIG(p)->xCurrentTimeInt64(ORIG(p), piNow);
   }
-  double r;
+  if (!ORIG(p)->xCurrentTime) {
+    return SQLITE_ERROR;
+  }
+  double r = 0;
   int rc = ORIG(p)->xCurrentTime(ORIG(p), &r);
-  *piNow = (sqlite3_int64)(r * 86400000.0);
+  if (rc == SQLITE_OK) {
+    *piNow = (sqlite3_int64)(r * 86400000.0);
+  }
   return rc;
 }
 static int clockCurrentTime(sqlite3_vfs *p, double *prNow) {
   sqlite3_int64 i = 0;
   int rc = clockCurrentTimeInt64(p, &i);
-  *prNow = i / 86400000.0;
+  if (rc == SQLITE_OK) {
+    *prNow = i / 86400000.0;
+  }
   return rc;
 }
 
@@ -124,7 +131,7 @@ static int clockVfsRegister(const char *zName, clockVfs **ppOut) {
   v->base.mxPathname = orig->mxPathname;
   v->base.zName = zName;
   v->base.xOpen = clockOpen;
-  v->base.xDelete = clockDelete;
+  v->base.xDelete = orig->xDelete ? clockDelete : 0;
   v->base.xAccess = clockAccess;
   v->base.xFullPathname = clockFullPathname;
   v->base.xDlOpen = orig->xDlOpen ? clockDlOpen : 0;
