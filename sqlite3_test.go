@@ -17,6 +17,7 @@ import (
 	"math/rand"
 	"net/url"
 	"os"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"runtime"
@@ -3018,6 +3019,48 @@ func benchmarkQueryParallel(b *testing.B) {
 	})
 }
 
+// TestExecSyncResetsStatement verifies that a successful Stmt.Exec resets the
+// statement (#912). INSERT ... RETURNING stops at its first row, so without
+// the reset the statement stays active and keeps the write transaction open:
+// another connection neither sees the row nor can write.
+func TestExecSyncResetsStatement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	db1, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db1.Close()
+	db1.SetMaxOpenConns(1)
+	db2, err := sql.Open("sqlite3", path+"?_busy_timeout=0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db2.Close()
+
+	if _, err := db1.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY)"); err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := db1.Prepare("INSERT INTO t (id) VALUES (?) RETURNING id")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Close()
+	if _, err := stmt.Exec(1); err != nil {
+		t.Fatal(err)
+	}
+
+	var n int
+	if err := db2.QueryRow("SELECT COUNT(*) FROM t").Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 1 {
+		t.Fatalf("COUNT(*) from another connection = %d, want 1", n)
+	}
+	if _, err := db2.Exec("INSERT INTO t (id) VALUES (2)"); err != nil {
+		t.Fatalf("write from another connection: %v", err)
+	}
+}
+
 // TestConnMethodsAfterClose exercises the *SQLiteConn methods that reach
 // into SQLite with the connection handle. SQLite dereferences that handle
 // without checking it, so before these guards every one of them crashed
@@ -3101,4 +3144,52 @@ func TestConnMethodsAfterClose(t *testing.T) {
 			t.Errorf("SetLimit() = %d, want -1", got)
 		}
 	})
+}
+
+// TestConnMethodsDuringClose calls connection methods from a callback
+// that SQLite runs while Close closes the connection: closing a connection
+// with an open transaction rolls it back and runs the rollback hook. Close
+// holds c.mu meanwhile, so the methods must not wait for it, and they see
+// the connection as closed.
+func TestConnMethodsDuringClose(t *testing.T) {
+	conn, err := (&SQLiteDriver{}).Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := conn.(*SQLiteConn)
+	type values struct {
+		limit      int
+		autoCommit bool
+	}
+	got := make(chan values, 1)
+	c.RegisterRollbackHook(func() {
+		select {
+		case got <- values{c.GetLimit(SQLITE_LIMIT_LENGTH), c.AutoCommit()}:
+		default:
+		}
+	})
+	if _, err := c.Exec("BEGIN; CREATE TABLE foo (id INTEGER)", nil); err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan error, 1)
+	go func() { closed <- c.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Close did not return")
+	}
+	select {
+	case v := <-got:
+		if v.limit != -1 {
+			t.Errorf("GetLimit() = %d during Close, want -1", v.limit)
+		}
+		if v.autoCommit {
+			t.Error("AutoCommit() = true during Close, want false")
+		}
+	default:
+		t.Error("the rollback hook did not run")
+	}
 }

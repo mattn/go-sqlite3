@@ -389,7 +389,6 @@ static int sqlite3_system_errno(sqlite3 *db) {
 import "C"
 import (
 	"context"
-	"database/sql"
 	"database/sql/driver"
 	"errors"
 	"fmt"
@@ -401,6 +400,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -429,16 +429,6 @@ const (
 	columnDatetime  string = "datetime"
 	columnTimestamp string = "timestamp"
 )
-
-// This variable can be replaced with -ldflags like below:
-// go build -ldflags="-X 'github.com/mattn/go-sqlite3.driverName=my-sqlite3'"
-var driverName = "sqlite3"
-
-func init() {
-	if driverName != "" {
-		sql.Register(driverName, &SQLiteDriver{})
-	}
-}
 
 // Version returns SQLite library version information.
 func Version() (libVersion string, libVersionNumber int, sourceID string) {
@@ -548,13 +538,29 @@ type SQLiteDriver struct {
 type SQLiteConn struct {
 	mu sync.Mutex
 	db *C.sqlite3
+	// closing is set, with mu held, once Close starts closing the
+	// connection. SQLite runs callbacks such as the rollback hook or the
+	// Disconnect method of a virtual table while Close finalizes cached
+	// statements and closes the connection, so dbConnOpen reads closing
+	// without mu.
+	closing atomic.Bool
+	// rollbackFailed marks an unfinished transaction after a failed rollback.
+	// It is guarded by mu and prevents the connection from returning to the pool.
+	rollbackFailed bool
 	// activeRows identifies the cancellable Rows currently calling sqlite3_step.
 	// It is guarded by mu so a stale cancellation cannot interrupt later work.
-	activeRows  *SQLiteRows
-	loc         *time.Location
-	txlock      string
-	funcs       []*functionInfo
-	aggregators []*aggInfo
+	activeRows *SQLiteRows
+	// callbackPanic holds a panic recovered inside a SQLite C callback
+	// (RegisterFunc/aggregators). The trampoline converts it to an SQL
+	// error so SQLite can release the connection mutex, then the Go
+	// caller re-raises it after sqlite3_step returns. Guarded by
+	// callbackPanicMu so it never nests under c.mu.
+	callbackPanicMu sync.Mutex
+	callbackPanic   any
+	loc             *time.Location
+	txlock          string
+	funcs           []*functionInfo
+	aggregators     []*aggInfo
 	// authorizerMu guards authorizerHandle. It is deliberately not c.mu:
 	// sqlite3_set_authorizer takes db->mutex, while the cancellation path
 	// takes c.mu, so holding c.mu here would invert the lock order.
@@ -758,7 +764,9 @@ func (tx *SQLiteTx) Commit() error {
 		// return from Commit() - we must clean up to honour its semantics.
 		// We don't know if the ROLLBACK is strictly necessary, but according
 		// to sqlite's docs, there is no harm in calling ROLLBACK unnecessarily.
-		tx.c.exec(context.Background(), "ROLLBACK", nil)
+		if rollbackErr := tx.Rollback(); errors.Is(rollbackErr, driver.ErrBadConn) {
+			return errors.Join(err, driver.ErrBadConn)
+		}
 	}
 	return err
 }
@@ -766,6 +774,14 @@ func (tx *SQLiteTx) Commit() error {
 // Rollback transaction.
 func (tx *SQLiteTx) Rollback() error {
 	_, err := tx.c.exec(context.Background(), "ROLLBACK", nil)
+	if err != nil && !tx.c.AutoCommit() {
+		tx.c.mu.Lock()
+		tx.c.rollbackFailed = true
+		tx.c.mu.Unlock()
+		// A pinned sql.Conn is not returned to the pool yet, so IsValid
+		// alone cannot prevent it from reusing the unfinished transaction.
+		return errors.Join(err, driver.ErrBadConn)
+	}
 	return err
 }
 
@@ -1103,8 +1119,11 @@ func (c *SQLiteConn) RegisterAggregator(name string, impl any, pure bool) error 
 }
 
 // AutoCommit return which currently auto commit or not.
-// It reports false once the connection has been closed.
+// It reports false once Close has started.
 func (c *SQLiteConn) AutoCommit() bool {
+	if c.closing.Load() {
+		return false
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.db == nil {
@@ -1209,6 +1228,7 @@ func (c *SQLiteConn) execNoArgs(query string) (driver.Result, error) {
 			query = ""
 		}
 		C.free(unsafe.Pointer(pquery))
+		c.raiseCallbackPanic()
 		if rv != C.SQLITE_ROW && rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
 			return nil, c.lastError()
 		}
@@ -2118,9 +2138,11 @@ func (c *SQLiteConn) Close() error {
 		return nil
 	}
 	runtime.SetFinalizer(c, nil)
+	c.closing.Store(true)
 	c.closeCachedStmtsLocked()
 	rv := C.sqlite3_close_v2(c.db)
 	if rv != C.SQLITE_OK {
+		c.closing.Store(false)
 		return lastError(c.db)
 	}
 	deleteHandles(c)
@@ -2133,7 +2155,7 @@ func (c *SQLiteConn) Close() error {
 }
 
 func (c *SQLiteConn) dbConnOpen() bool {
-	if c == nil {
+	if c == nil || c.closing.Load() {
 		return false
 	}
 	c.mu.Lock()
@@ -3005,27 +3027,36 @@ func (s *SQLiteStmt) exec(ctx context.Context, args []driver.NamedValue) (driver
 	sema := make(chan struct{})
 	var r driver.Result
 	var err error
+	// execSync re-raises a panic recovered inside a SQLite callback, and it runs on
+	// this goroutine: recover is impossible there, so carry the value back to the
+	// caller and panic again on its goroutine.
+	var callbackPanic any
 	go func() {
+		defer func() {
+			callbackPanic = recover()
+			close(sema)
+		}()
 		r, err = s.execSync(args)
-		close(sema)
 	}()
 	select {
 	case <-sema:
-		return r, err
 	case <-ctx.Done():
 		select {
 		case <-sema: // no need to interrupt, operation completed in db
-			return r, err
 		default:
 			// this is still racy and can be no-op if executed between sqlite3_* calls in execSync.
 			C.sqlite3_interrupt(s.c.db)
 			<-sema // wait for goroutine completed
 			if isInterruptErr(err) {
-				return nil, ctx.Err()
+				r = nil
+				err = ctx.Err()
 			}
-			return r, err
 		}
 	}
+	if callbackPanic != nil {
+		panic(callbackPanic)
+	}
+	return r, err
 }
 
 func (s *SQLiteStmt) execSync(args []driver.NamedValue) (driver.Result, error) {
@@ -3036,10 +3067,18 @@ func (s *SQLiteStmt) execSync(args []driver.NamedValue) (driver.Result, error) {
 
 	var rowid, changes C.longlong
 	rv := C._sqlite3_step_row_internal(s.s, &rowid, &changes)
+	s.c.raiseCallbackPanic()
 	if rv != C.SQLITE_ROW && rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
 		err := s.c.lastError()
 		C._sqlite3_reset_clear(s.s)
 		return nil, err
+	}
+
+	// Reset on the success path so an autocommit/implicit transaction is
+	// committed promptly. Without this, the statement stays active until the
+	// next bind/reset/finalize, delaying the commit (see #912).
+	if rv = C.sqlite3_reset(s.s); rv != C.SQLITE_OK {
+		return nil, s.c.lastError()
 	}
 
 	return &SQLiteResult{id: int64(rowid), changes: int64(changes)}, nil
@@ -3087,6 +3126,27 @@ func (c *SQLiteConn) interruptActiveRows(rows *SQLiteRows) {
 	defer c.mu.Unlock()
 	if c.activeRows == rows && c.db != nil {
 		C.sqlite3_interrupt(c.db)
+	}
+}
+
+// noteCallbackPanic records a panic recovered in a SQLite callback trampoline.
+func (c *SQLiteConn) noteCallbackPanic(v any) {
+	c.callbackPanicMu.Lock()
+	if c.callbackPanic == nil {
+		c.callbackPanic = v
+	}
+	c.callbackPanicMu.Unlock()
+}
+
+// raiseCallbackPanic re-raises a panic recovered during the last callback
+// after sqlite3_step has returned and released SQLite's connection mutex.
+func (c *SQLiteConn) raiseCallbackPanic() {
+	c.callbackPanicMu.Lock()
+	p := c.callbackPanic
+	c.callbackPanic = nil
+	c.callbackPanicMu.Unlock()
+	if p != nil {
+		panic(p)
 	}
 }
 
@@ -3212,6 +3272,7 @@ func (rc *SQLiteRows) Next(dest []driver.Value) error {
 	if rc.stopCancellation == nil {
 		if rc.ctx.Done() == nil {
 			rv := C._sqlite3_step_values(rc.s.s, C.int(len(dest)), rc.colvals)
+			rc.s.c.raiseCallbackPanic()
 			return rc.readStepResult(dest, rv, true)
 		}
 		conn := rc.s.c
@@ -3294,6 +3355,7 @@ func (rc *SQLiteRows) bindAndFirstStepLocked(args []driver.NamedValue) (C.int, e
 			return step()
 		}()
 	}
+	s.c.raiseCallbackPanic()
 	if err := rc.ctx.Err(); err != nil {
 		rc.stopWatchingCancellation()
 		C._sqlite3_reset_clear(s.s)
@@ -3334,7 +3396,9 @@ func (rc *SQLiteRows) bindAndFirstStepLocked(args []driver.NamedValue) (C.int, e
 func (rc *SQLiteRows) stepCancellableLocked(ncol int) C.int {
 	rc.startStepping()
 	defer rc.finishStepping()
-	return C._sqlite3_step_values(rc.s.s, C.int(ncol), rc.colvals)
+	rv := C._sqlite3_step_values(rc.s.s, C.int(ncol), rc.colvals)
+	rc.s.c.raiseCallbackPanic()
+	return rv
 }
 
 func (rc *SQLiteRows) readStepResult(dest []driver.Value, rv C.int, filled bool) error {
@@ -3365,8 +3429,8 @@ func (rc *SQLiteRows) readStepResult(dest []driver.Value, rv C.int, filled bool)
 		switch col.typ {
 		case C.SQLITE_INTEGER:
 			val := int64(col.i64)
-			switch decltype[i] {
-			case columnTimestamp, columnDatetime, columnDate:
+			switch {
+			case isTimeDeclType(decltype[i]):
 				var t time.Time
 				// Assume a millisecond unix timestamp if it's 13 digits -- too
 				// large to be a reasonable timestamp in seconds.
@@ -3381,7 +3445,7 @@ func (rc *SQLiteRows) readStepResult(dest []driver.Value, rv C.int, filled bool)
 					t = t.In(rc.s.c.loc)
 				}
 				dest[i] = t
-			case "boolean":
+			case decltype[i] == "boolean":
 				dest[i] = val > 0
 			default:
 				dest[i] = val
@@ -3405,8 +3469,8 @@ func (rc *SQLiteRows) readStepResult(dest []driver.Value, rv C.int, filled bool)
 			n := int(col.n)
 			s := C.GoStringN((*C.char)(unsafe.Pointer(col.ptr)), C.int(n))
 
-			switch decltype[i] {
-			case columnTimestamp, columnDatetime, columnDate:
+			switch {
+			case isTimeDeclType(decltype[i]):
 				var t time.Time
 				s = strings.TrimSuffix(s, "Z")
 				for _, format := range SQLiteTimestampFormats {
