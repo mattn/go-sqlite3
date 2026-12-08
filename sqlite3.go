@@ -118,6 +118,15 @@ _sqlite3_column_values(sqlite3_stmt *stmt, int ncol, sqlite3_go_col *cols) {
 #include <stdint.h>
 
 static int
+_sqlite3_error_offset(sqlite3* db) {
+#if SQLITE_VERSION_NUMBER >= 3038000
+  return sqlite3_error_offset(db);
+#else
+  return -1;
+#endif
+}
+
+static int
 _sqlite3_exec(sqlite3* db, const char* pcmd, long long* rowid, long long* changes)
 {
   int rv = sqlite3_exec(db, pcmd, 0, 0, 0);
@@ -1153,6 +1162,15 @@ func lastError(db *C.sqlite3) error {
 	}
 }
 
+func (c *SQLiteConn) lastPrepareError() error {
+	err := c.lastError()
+	if e, ok := err.(Error); ok {
+		e.sqlOffsetPlusOne = int(C._sqlite3_error_offset(c.db)) + 1
+		return e
+	}
+	return err
+}
+
 // Exec implements Execer.
 func (c *SQLiteConn) Exec(query string, args []driver.Value) (driver.Result, error) {
 	return c.exec(context.Background(), query, valueToNamedValue(args))
@@ -1164,12 +1182,13 @@ func (c *SQLiteConn) exec(ctx context.Context, query string, args []driver.Named
 		return c.execNoArgs(query)
 	}
 
+	sqlLen := len(query)
 	start := 0
 	var res driver.Result
 	for {
 		s, err := c.prepareWithCache(ctx, query)
 		if err != nil {
-			return nil, err
+			return nil, offsetSQLError(err, sqlLen-len(query))
 		}
 		if s.(*SQLiteStmt).s != nil {
 			na := s.NumInput()
@@ -1204,7 +1223,9 @@ func (c *SQLiteConn) execNoArgs(query string) (driver.Result, error) {
 	// Keep rowid/changes across iterations: an empty trailing statement
 	// (comment or extra ';') must not replace the previous result with 0.
 	var rowid, changes C.longlong
+	sqlLen := len(query)
 	for len(query) > 0 {
+		prefix := sqlLen - len(query)
 		var tail *C.char
 		var nParams C.int
 		pquery := C.CString(query)
@@ -1213,6 +1234,7 @@ func (c *SQLiteConn) execNoArgs(query string) (driver.Result, error) {
 			C.free(unsafe.Pointer(pquery))
 			return nil, fmt.Errorf("not enough args to execute query: want %d got 0", nParams)
 		}
+		prepareFailed := tail == nil
 		if tail != nil && *tail != '\000' {
 			query = strings.TrimSpace(C.GoString(tail))
 		} else {
@@ -1221,6 +1243,10 @@ func (c *SQLiteConn) execNoArgs(query string) (driver.Result, error) {
 		C.free(unsafe.Pointer(pquery))
 		c.raiseCallbackPanic()
 		if rv != C.SQLITE_ROW && rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
+			// The C helper only clears the tail on a prepare error.
+			if prepareFailed {
+				return nil, offsetSQLError(c.lastPrepareError(), prefix)
+			}
 			return nil, c.lastError()
 		}
 		res = &SQLiteResult{id: int64(rowid), changes: int64(changes)}
@@ -1237,11 +1263,12 @@ func (c *SQLiteConn) Query(query string, args []driver.Value) (driver.Rows, erro
 }
 
 func (c *SQLiteConn) query(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	sqlLen := len(query)
 	start := 0
 	for {
 		s, err := c.prepareWithCache(ctx, query)
 		if err != nil {
-			return nil, err
+			return nil, offsetSQLError(err, sqlLen-len(query))
 		}
 		ss := s.(*SQLiteStmt)
 		ss.cls = true
@@ -2253,7 +2280,7 @@ func (c *SQLiteConn) prepare(ctx context.Context, query string) (driver.Stmt, er
 	var tail *C.char
 	rv := C._sqlite3_prepare_v2_internal(c.db, pquery, C.int(len(query)), &s, &tail)
 	if rv != C.SQLITE_OK {
-		return nil, c.lastError()
+		return nil, c.lastPrepareError()
 	}
 	var t string
 	if tail != nil && *tail != '\000' {
