@@ -412,6 +412,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 	"unsafe"
 )
 
@@ -596,6 +597,7 @@ type SQLiteStmt struct {
 	c           *SQLiteConn
 	s           *C.sqlite3_stmt
 	t           string
+	tailOffset  int // Byte offset of t within the input SQL.
 	closed      bool
 	cls         bool // True if the statement was created by SQLiteConn.Query
 	numInput    int32
@@ -1182,13 +1184,13 @@ func (c *SQLiteConn) exec(ctx context.Context, query string, args []driver.Named
 		return c.execNoArgs(query)
 	}
 
-	sqlLen := len(query)
+	sqlOffset := 0
 	start := 0
 	var res driver.Result
 	for {
 		s, err := c.prepareWithCache(ctx, query)
 		if err != nil {
-			return nil, offsetSQLError(err, sqlLen-len(query))
+			return nil, offsetSQLError(err, sqlOffset)
 		}
 		if s.(*SQLiteStmt).s != nil {
 			na := s.NumInput()
@@ -1205,6 +1207,7 @@ func (c *SQLiteConn) exec(ctx context.Context, query string, args []driver.Named
 			start += na
 		}
 		tail := s.(*SQLiteStmt).t
+		sqlOffset += s.(*SQLiteStmt).tailOffset
 		s.Close()
 		if tail == "" {
 			if res == nil {
@@ -1223,9 +1226,8 @@ func (c *SQLiteConn) execNoArgs(query string) (driver.Result, error) {
 	// Keep rowid/changes across iterations: an empty trailing statement
 	// (comment or extra ';') must not replace the previous result with 0.
 	var rowid, changes C.longlong
-	sqlLen := len(query)
+	sqlOffset := 0
 	for len(query) > 0 {
-		prefix := sqlLen - len(query)
 		var tail *C.char
 		var nParams C.int
 		pquery := C.CString(query)
@@ -1235,20 +1237,18 @@ func (c *SQLiteConn) execNoArgs(query string) (driver.Result, error) {
 			return nil, fmt.Errorf("not enough args to execute query: want %d got 0", nParams)
 		}
 		prepareFailed := tail == nil
-		if tail != nil && *tail != '\000' {
-			query = strings.TrimSpace(C.GoString(tail))
-		} else {
-			query = ""
-		}
+		next, consumed := sqlTail(pquery, tail)
 		C.free(unsafe.Pointer(pquery))
 		c.raiseCallbackPanic()
 		if rv != C.SQLITE_ROW && rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
 			// The C helper only clears the tail on a prepare error.
 			if prepareFailed {
-				return nil, offsetSQLError(c.lastPrepareError(), prefix)
+				return nil, offsetSQLError(c.lastPrepareError(), sqlOffset)
 			}
 			return nil, c.lastError()
 		}
+		sqlOffset += consumed
+		query = next
 		res = &SQLiteResult{id: int64(rowid), changes: int64(changes)}
 	}
 	if res == nil {
@@ -1263,12 +1263,12 @@ func (c *SQLiteConn) Query(query string, args []driver.Value) (driver.Rows, erro
 }
 
 func (c *SQLiteConn) query(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
-	sqlLen := len(query)
+	sqlOffset := 0
 	start := 0
 	for {
 		s, err := c.prepareWithCache(ctx, query)
 		if err != nil {
-			return nil, offsetSQLError(err, sqlLen-len(query))
+			return nil, offsetSQLError(err, sqlOffset)
 		}
 		ss := s.(*SQLiteStmt)
 		ss.cls = true
@@ -1276,6 +1276,7 @@ func (c *SQLiteConn) query(ctx context.Context, query string, args []driver.Name
 		// when the input is empty or contains only whitespace/comments.
 		if ss.s == nil {
 			tail := ss.t
+			sqlOffset += ss.tailOffset
 			ss.Close()
 			if tail == "" {
 				return &SQLiteRows{cls: true, ctx: ctx}, nil
@@ -1299,6 +1300,7 @@ func (c *SQLiteConn) query(ctx context.Context, query string, args []driver.Name
 		if tail == "" {
 			return rows, nil
 		}
+		sqlOffset += ss.tailOffset
 		rows.Close()
 		ss.Close()
 		query = tail
@@ -2282,16 +2284,25 @@ func (c *SQLiteConn) prepare(ctx context.Context, query string) (driver.Stmt, er
 	if rv != C.SQLITE_OK {
 		return nil, c.lastPrepareError()
 	}
-	var t string
-	if tail != nil && *tail != '\000' {
-		t = strings.TrimSpace(C.GoString(tail))
-	}
-	ss := &SQLiteStmt{c: c, s: s, t: t}
+	t, offset := sqlTail(pquery, tail)
+	ss := &SQLiteStmt{c: c, s: s, t: t, tailOffset: offset}
 	if s != nil {
 		ss.numInput = int32(C.sqlite3_bind_parameter_count(s))
 	}
 	runtime.SetFinalizer(ss, (*SQLiteStmt).Close)
 	return ss, nil
+}
+
+// sqlTail keeps the existing trim behavior without counting trailing
+// whitespace as part of the SQL consumed before the next statement.
+func sqlTail(query, tail *C.char) (string, int) {
+	if tail == nil || *tail == '\000' {
+		return "", 0
+	}
+	raw := C.GoString(tail)
+	left := strings.TrimLeftFunc(raw, unicode.IsSpace)
+	offset := int(uintptr(unsafe.Pointer(tail))-uintptr(unsafe.Pointer(query))) + len(raw) - len(left)
+	return strings.TrimSpace(left), offset
 }
 
 func (c *SQLiteConn) prepareWithCache(ctx context.Context, query string) (driver.Stmt, error) {

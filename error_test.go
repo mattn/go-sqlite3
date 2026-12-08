@@ -36,8 +36,8 @@ func TestErrorSQLOffset(t *testing.T) {
 	_, version, _ := Version()
 	const (
 		singleSQL        = "SELEC 1"
-		batchSQL         = "SELECT 'é';\n  SELEC 2"
-		parameterizedSQL = "SELECT ?;\n  SELEC 2"
+		batchSQL         = "SELECT 'é';\n  SELEC 2\n\t "
+		parameterizedSQL = "SELECT ?;\n  SELEC 2\n\t "
 	)
 	for _, tc := range []struct {
 		name string
