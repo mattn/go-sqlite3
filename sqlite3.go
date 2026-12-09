@@ -194,6 +194,12 @@ _sqlite3_exec_no_args(sqlite3* db, const char* zSql, int nBytes, long long* rowi
   rv = _sqlite3_step_row_blocking(stmt, rowid, changes);
 #else
   rv = sqlite3_step(stmt);
+  // A statement with a RETURNING clause has not finished when it returns a
+  // row. Finish it, so that the counts read below are its own, and so that
+  // an error raised as it commits is returned.
+  if (rv == SQLITE_ROW) {
+    rv = sqlite3_reset(stmt);
+  }
   *rowid = (long long) sqlite3_last_insert_rowid(db);
   *changes = (long long) sqlite3_changes(db);
 #endif
@@ -233,6 +239,12 @@ static int
 _sqlite3_step_row_internal(sqlite3_stmt* stmt, long long* rowid, long long* changes)
 {
   int rv = sqlite3_step(stmt);
+  // A statement with a RETURNING clause has not finished when it returns a
+  // row. Finish it, so that the counts read below are its own, and so that
+  // an error raised as it commits is returned.
+  if (rv == SQLITE_ROW) {
+    rv = sqlite3_reset(stmt);
+  }
   sqlite3* db = sqlite3_db_handle(stmt);
   *rowid = (long long) sqlite3_last_insert_rowid(db);
   *changes = (long long) sqlite3_changes(db);
