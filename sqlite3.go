@@ -2333,6 +2333,20 @@ func (c *SQLiteConn) GetFilename(schemaName string) string {
 	return C.GoString(C.sqlite3_db_filename(c.db, cSchema))
 }
 
+// TotalChanges returns the total number of rows inserted, modified or deleted
+// by all INSERT, UPDATE and DELETE statements completed since the connection
+// was opened, including those executed as part of triggers. A statement which
+// changes no rows leaves the total as it was, as does any other kind of
+// statement.
+// It returns 0 once the connection has been closed.
+// See: sqlite3_total_changes64, https://www.sqlite.org/c3ref/total_changes.html
+func (c *SQLiteConn) TotalChanges() int64 {
+	if !c.dbConnOpen() {
+		return 0
+	}
+	return int64(C.sqlite3_total_changes64(c.db))
+}
+
 // GetLimit returns the current value of a run-time limit.
 // It returns -1 once the connection has been closed.
 // See: sqlite3_limit, http://www.sqlite.org/c3ref/limit.html
