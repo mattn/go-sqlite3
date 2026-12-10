@@ -253,6 +253,11 @@ func (c *SQLiteConn) RegisterSeededRandom() error {
 		return errConnClosed
 	}
 	if rc := C.seededRandomRegister(c.db); rc != C.SQLITE_OK {
+		// Allocating the per-connection state can fail without setting a
+		// connection error, so report SQLITE_NOMEM from the return code.
+		if rc == C.SQLITE_NOMEM {
+			return Error{Code: ErrNomem, ExtendedCode: ErrNoExtended(rc)}
+		}
 		return c.lastError()
 	}
 	return nil

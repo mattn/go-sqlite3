@@ -14,6 +14,8 @@ import (
 	"errors"
 	"io"
 	"math"
+	"os"
+	"os/exec"
 	"testing"
 )
 
@@ -328,6 +330,31 @@ func Test_SeededRandom_NotRegistered(t *testing.T) {
 	b := queryBlob(t, c, `SELECT randomblob(16)`)
 	if len(a) != 16 || bytes.Equal(a, b) {
 		t.Fatalf("built-in randomblob() returned %x then %x", a, b)
+	}
+}
+
+func Test_SeededRandom_RegisterNoMem(t *testing.T) {
+	// The hard heap limit applies to the whole process and cannot be raised
+	// with SQL. Run this test in a child so it has its own SQLite allocator.
+	const child = "SQLITE3_TEST_SEEDED_RANDOM_NOMEM"
+	if os.Getenv(child) != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^Test_SeededRandom_RegisterNoMem$")
+		cmd.Env = append(os.Environ(), child+"=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("child process: %v\n%s", err, out)
+		}
+		return
+	}
+
+	c := openAttachAuthorizerConn(t, ":memory:")
+	limiter := openAttachAuthorizerConn(t, ":memory:")
+	// Set the limit on a separate connection to leave c's error code alone.
+	// SQLite can hit the new limit while finishing the PRAGMA itself.
+	if _, err := limiter.Exec("PRAGMA hard_heap_limit=1", nil); err != nil && !errors.Is(err, ErrNomem) {
+		t.Fatal(err)
+	}
+	if err := c.RegisterSeededRandom(); !errors.Is(err, ErrNomem) {
+		t.Fatalf("RegisterSeededRandom: want ErrNomem, got %v", err)
 	}
 }
 
