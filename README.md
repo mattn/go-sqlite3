@@ -511,9 +511,11 @@ For an example, see [dinedal/go-sqlite3-extension-functions](https://github.com/
     date and time columns. For example, `file:foo.db?_loc=auto` uses the
     process's local time zone and `file:foo.db?_loc=UTC` uses UTC.
 
-    When the driver binds a `time.Time` query argument, it formats the value
-    with its existing time zone offset. Pass `t.UTC()` to bind a UTC timestamp,
-    including when passing query bounds for timestamps stored in UTC.
+    By default, a bound `time.Time` uses the value's existing time zone offset.
+    Pass `t.UTC()` to bind a UTC timestamp with that format. When comparing
+    timestamp text, match the format of the stored values. For example, bind
+    `t.UTC().Format(time.DateTime)` for UTC text stored by `CURRENT_TIMESTAMP`,
+    which uses a layout without an offset.
 
 - Which column declarations are converted to `time.Time`?
 

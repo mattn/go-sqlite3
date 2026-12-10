@@ -1336,8 +1336,8 @@ func (c *SQLiteConn) begin(ctx context.Context) (driver.Tx, error) {
 //
 //	_loc=XXX
 //	  Set the location of time.Time values read from date and time columns.
-//	  Use "auto" for the process's local time zone. Bound time.Time values
-//	  are formatted with their existing time zone offset.
+//	  Use "auto" for the process's local time zone. The default format for
+//	  bound time.Time values uses the value's existing time zone offset.
 //
 //	_mutex=XXX
 //	  Specify mutex mode. XXX can be "no", "full".
