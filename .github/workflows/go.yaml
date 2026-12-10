@@ -112,4 +112,57 @@ jobs:
           env_vars: OS,GO
           file: coverage.txt
 
+  test-windows-arm64:
+    name: Test for Windows ARM64
+    runs-on: windows-11-arm
+    defaults:
+      run:
+        shell: bash
+
+    strategy:
+      matrix:
+        go: ['1.24', '1.25', '1.26']
+      fail-fast: false
+    env:
+      OS: windows-11-arm
+      GO: ${{ matrix.go }}
+    steps:
+      # ARM64 runners ship no gcc; use clang from MSYS2 CLANGARM64.
+      - uses: msys2/setup-msys2@v2
+        with:
+          update: true
+          install: mingw-w64-clang-aarch64-clang mingw-w64-clang-aarch64-sqlite3
+          msystem: CLANGARM64
+          path-type: inherit
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: ${{ matrix.go }}
+
+      - name: Add $GOPATH/bin to $PATH
+        run: |
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+        shell: msys2 {0}
+
+      - uses: actions/checkout@v6
+
+      # The race detector is not supported on windows/arm64, so -race is omitted.
+      - name: 'Tags: default'
+        run: |
+          export PATH="/clangarm64/bin:$PATH" CC=aarch64-w64-mingw32-clang
+          go build -v -tags ""
+        shell: msys2 {0}
+
+      - name: 'Tags: libsqlite3'
+        run: |
+          export PATH="/clangarm64/bin:$PATH" CC=aarch64-w64-mingw32-clang
+          go build -v -tags "libsqlite3"
+        shell: msys2 {0}
+
+      - name: 'Tags: vacuum'
+        run: |
+          export PATH="/clangarm64/bin:$PATH" CC=aarch64-w64-mingw32-clang
+          go build -v -tags "sqlite_vacuum_full"
+        shell: msys2 {0}
+
 # based on: github.com/koron-go/_skeleton/.github/workflows/go.yml
