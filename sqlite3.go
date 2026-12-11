@@ -2262,16 +2262,20 @@ func (c *SQLiteConn) putCachedStmt(s *SQLiteStmt) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	return c.putCachedStmtLocked(s)
+	cached, _ := c.putCachedStmtLocked(s)
+	return cached
 }
 
-func (c *SQLiteConn) putCachedStmtLocked(s *SQLiteStmt) bool {
+// putCachedStmtLocked resets s and adds it to the cache. If the reset fails,
+// s is not cached and the reset's error is returned: resetting a write whose
+// rows were not all read commits it, and that commit can fail.
+func (c *SQLiteConn) putCachedStmtLocked(s *SQLiteStmt) (bool, error) {
 	if c.db == nil {
-		return false
+		return false, nil
 	}
 	rv := C._sqlite3_reset_clear(s.s)
 	if rv != C.SQLITE_ROW && rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
-		return false
+		return false, c.lastError()
 	}
 	// If full, finalize the LRU entry at index 0 and shift left; the
 	// freed tail slot is immediately reused by the append below.
@@ -2281,7 +2285,7 @@ func (c *SQLiteConn) putCachedStmtLocked(s *SQLiteStmt) bool {
 		c.stmtCache = c.stmtCache[:len(c.stmtCache)-1]
 	}
 	c.stmtCache = append(c.stmtCache, s)
-	return true
+	return true, nil
 }
 
 func (c *SQLiteConn) closeCachedStmtsLocked() {
@@ -2518,17 +2522,21 @@ func (s *SQLiteStmt) Close() error {
 		s.c = nil
 		return nil
 	}
+	var resetErr error
 	if s.cacheKey != "" {
 		conn.mu.Lock()
 		if conn.db == nil {
 			conn.mu.Unlock()
 			return errors.New("sqlite statement with already closed database connection")
 		}
-		if conn.putCachedStmtLocked(s) {
-			conn.mu.Unlock()
+		cached, err := conn.putCachedStmtLocked(s)
+		conn.mu.Unlock()
+		if cached {
 			return nil
 		}
-		conn.mu.Unlock()
+		// sqlite3_finalize after a failed reset returns SQLITE_OK, so
+		// report the reset's error instead.
+		resetErr = err
 	} else if !conn.dbConnOpen() {
 		return errors.New("sqlite statement with already closed database connection")
 	}
@@ -2536,6 +2544,9 @@ func (s *SQLiteStmt) Close() error {
 	s.c = nil
 	s.freeScratch()
 	rv := C.sqlite3_finalize(stmt)
+	if resetErr != nil {
+		return resetErr
+	}
 	if rv != C.SQLITE_OK {
 		return conn.lastError()
 	}
