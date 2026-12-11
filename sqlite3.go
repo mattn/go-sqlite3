@@ -171,6 +171,21 @@ _sqlite3_reset_clear(sqlite3_stmt* stmt)
   return rv;
 }
 
+// Reset before a bind, clearing the old bindings only when asked to.
+// sqlite3_clear_bindings expires a statement whose plan depends on a
+// bound value (LIMIT ?, LIKE ?, a range estimated with STAT4), so the
+// next step compiles it again. A caller that rebinds every parameter
+// passes clear == 0 and keeps the compiled statement.
+static int
+_sqlite3_reset_for_bind(sqlite3_stmt* stmt, int clear)
+{
+  int rv = sqlite3_reset(stmt);
+  if (clear) {
+    sqlite3_clear_bindings(stmt);
+  }
+  return rv;
+}
+
 #ifdef SQLITE_ENABLE_UNLOCK_NOTIFY
 extern int _sqlite3_step_blocking(sqlite3_stmt *stmt);
 extern int _sqlite3_step_row_blocking(sqlite3_stmt* stmt, long long* rowid, long long* changes);
@@ -295,7 +310,12 @@ _sqlite3_bind_step_columns(sqlite3_stmt* stmt, sqlite3_go_col* args, int nargs, 
     *ncol = -1;
     return rv;
   }
-  sqlite3_clear_bindings(stmt);
+  // The loop below rebinds parameters 1..nargs. Clear only when that
+  // leaves a parameter unbound: clearing expires a statement whose plan
+  // depends on a bound value, and the step would compile it again.
+  if (nargs < sqlite3_bind_parameter_count(stmt)) {
+    sqlite3_clear_bindings(stmt);
+  }
   for (i = 0; i < nargs; i++) {
     sqlite3_go_col* a = &args[i];
     switch (a->typ) {
@@ -2273,7 +2293,9 @@ func (c *SQLiteConn) putCachedStmtLocked(s *SQLiteStmt) (bool, error) {
 	if c.db == nil {
 		return false, nil
 	}
-	rv := C._sqlite3_reset_clear(s.s)
+	// Bindings are left in place, as they are on a statement the caller
+	// prepared: the next bind replaces or clears them.
+	rv := C.sqlite3_reset(s.s)
 	if rv != C.SQLITE_ROW && rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
 		return false, c.lastError()
 	}
@@ -2668,17 +2690,30 @@ func (s *SQLiteStmt) bindError(v driver.Value) error {
 }
 
 func (s *SQLiteStmt) bind(args []driver.NamedValue) error {
-	rv := C._sqlite3_reset_clear(s.s)
-	if rv != C.SQLITE_ROW && rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
-		return s.c.lastError()
-	}
-
+	// Positional arguments numbered 1..n rebind every parameter when
+	// there are at least as many as the statement takes. Anything else
+	// (a name that may match no parameter, a gap in the ordinals, too
+	// few arguments) can leave a parameter unbound, so the old bindings
+	// are cleared first.
 	hasNamed := false
+	clear := C.int(0)
+	if len(args) < int(s.numInput) {
+		clear = 1
+	}
 	for i := range args {
 		if args[i].Name != "" {
 			hasNamed = true
+			clear = 1
 			break
 		}
+		if args[i].Ordinal != i+1 {
+			clear = 1
+		}
+	}
+
+	rv := C._sqlite3_reset_for_bind(s.s, clear)
+	if rv != C.SQLITE_ROW && rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
+		return s.c.lastError()
 	}
 
 	if !hasNamed {
