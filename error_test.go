@@ -8,11 +8,13 @@
 package sqlite3
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"io/ioutil"
 	"os"
 	"path"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -21,6 +23,80 @@ func TestSimpleError(t *testing.T) {
 	e := ErrError.Error()
 	if e != "SQL logic error or missing database" && e != "SQL logic error" {
 		t.Error("wrong error code: " + e)
+	}
+}
+
+func TestErrorSQLOffset(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	_, version, _ := Version()
+	const (
+		singleSQL        = "SELEC 1"
+		batchSQL         = "SELECT 'é';\n  SELEC 2\n\t "
+		parameterizedSQL = "SELECT ?;\n  SELEC 2\n\t "
+	)
+	for _, tc := range []struct {
+		name string
+		want int
+		run  func() error
+	}{
+		{"prepare at byte zero", 0, func() error {
+			_, err := db.Prepare(singleSQL)
+			return err
+		}},
+		{"exec without arguments", strings.Index(batchSQL, "SELEC 2"), func() error {
+			_, err := db.Exec(batchSQL)
+			return err
+		}},
+		{"exec with arguments", strings.Index(parameterizedSQL, "SELEC 2"), func() error {
+			_, err := db.Exec(parameterizedSQL, 1)
+			return err
+		}},
+		{"query with arguments", strings.Index(parameterizedSQL, "SELEC 2"), func() error {
+			rows, err := db.QueryContext(context.Background(), parameterizedSQL, 1)
+			if err == nil {
+				rows.Close()
+			}
+			return err
+		}},
+		{"incomplete input has no token", -1, func() error {
+			_, err := db.Exec("SELECT")
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sqliteErr Error
+			err := tc.run()
+			if !errors.As(err, &sqliteErr) {
+				t.Fatalf("expected SQLite error, got %v", err)
+			}
+			if sqliteErr.Code != ErrError {
+				t.Fatalf("expected a SQL error, got %v", sqliteErr)
+			}
+			want := tc.want
+			if version < 3038000 {
+				want = -1
+			}
+			if got := sqliteErr.SQLOffset(); got != want {
+				t.Errorf("SQLOffset() = %d, want %d (%v)", got, want, err)
+			}
+		})
+	}
+
+	if _, err := db.Exec("CREATE TABLE foo (x UNIQUE); INSERT INTO foo VALUES (1)"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec("INSERT INTO foo VALUES (1)")
+	var sqliteErr Error
+	if !errors.As(err, &sqliteErr) || sqliteErr.Code != ErrConstraint || sqliteErr.SQLOffset() != -1 {
+		t.Fatalf("expected a constraint error without a SQL offset, got %v (offset %d)", err, sqliteErr.SQLOffset())
+	}
+	if got := (Error{}).SQLOffset(); got != -1 {
+		t.Errorf("zero Error offset = %d, want -1", got)
 	}
 }
 
