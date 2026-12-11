@@ -352,9 +352,9 @@ func TestStmtCacheForeignKeys(t *testing.T) {
 		})
 	}
 
-	t.Run("readonly", func(t *testing.T) {
+	t.Run("writes", func(t *testing.T) {
 		d := SQLiteDriver{}
-		conn, err := d.Open(":memory:?_stmt_cache_size=4")
+		conn, err := d.Open(":memory:?_stmt_cache_size=8")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -363,7 +363,9 @@ func TestStmtCacheForeignKeys(t *testing.T) {
 		if !c.stmtCacheEnabled {
 			t.Skip("statement cache disabled on this SQLite runtime")
 		}
-		if _, err := c.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY)", nil); err != nil {
+		// Set foreign_keys explicitly: the sqlite_foreign_keys build tag
+		// turns it on by default.
+		if _, err := c.Exec("PRAGMA foreign_keys=OFF; CREATE TABLE t (id INTEGER PRIMARY KEY)", nil); err != nil {
 			t.Fatal(err)
 		}
 		ctx := context.Background()
@@ -380,14 +382,28 @@ func TestStmtCacheForeignKeys(t *testing.T) {
 		const sel = "SELECT id FROM t"
 		const ins = "INSERT INTO t (id) VALUES (?)"
 		const del = "DELETE FROM t WHERE id = ?"
+
+		// Foreign keys off: writes have no foreign key checks to get
+		// wrong, so they are cached along with reads.
 		prepareAndClose(sel)
 		prepareAndClose(ins)
+		if cacheCount(c, sel) != 1 || cacheCount(c, ins) != 1 {
+			t.Fatalf("SELECT and INSERT should be cached with foreign keys off, got %#v", cacheKeys(c))
+		}
+
+		// Foreign keys on: the cached write is dropped instead of reused,
+		// and new writes are not cached. Reads still are.
+		if _, err := c.Exec("PRAGMA foreign_keys=ON", nil); err != nil {
+			t.Fatal(err)
+		}
+		prepareAndClose(ins)
 		prepareAndClose(del)
+		prepareAndClose(sel)
 		if cacheCount(c, sel) != 1 {
-			t.Fatalf("SELECT should be cached, got %#v", cacheKeys(c))
+			t.Fatalf("SELECT should stay cached, got %#v", cacheKeys(c))
 		}
 		if cacheCount(c, ins) != 0 || cacheCount(c, del) != 0 {
-			t.Fatalf("write statements should not be cached, got %#v", cacheKeys(c))
+			t.Fatalf("writes should not be cached with foreign keys on, got %#v", cacheKeys(c))
 		}
 	})
 }
