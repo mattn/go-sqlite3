@@ -1364,7 +1364,9 @@ func (c *SQLiteConn) begin(ctx context.Context) (driver.Tx, error) {
 // go-sqlite3 adds the following query parameters to those used by SQLite:
 //
 //	_loc=XXX
-//	  Specify location of time format. It's possible to specify "auto".
+//	  Set the location of time.Time values read from date and time columns.
+//	  Use "auto" for the process's local time zone. The default format for
+//	  bound time.Time values uses the value's existing time zone offset.
 //
 //	_mutex=XXX
 //	  Specify mutex mode. XXX can be "no", "full".

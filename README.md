@@ -130,7 +130,7 @@ Boolean values can be one of:
 | Secure Delete | `_secure_delete` | `boolean` \| `FAST` | For more information see [PRAGMA secure_delete](https://www.sqlite.org/pragma.html#pragma_secure_delete) |
 | Shared-Cache Mode | `cache` | <ul><li>shared</li><li>private</li></ul> | Set cache mode for more information see [sqlite.org](https://www.sqlite.org/sharedcache.html) |
 | Synchronous | `_synchronous` \| `_sync` | <ul><li>0 \| OFF</li><li>1 \| NORMAL</li><li>2 \| FULL</li><li>3 \| EXTRA</li></ul> | For more information see [PRAGMA synchronous](https://www.sqlite.org/pragma.html#pragma_synchronous) |
-| Time Zone Location | `_loc` | auto | Specify location of time format. |
+| Time Zone Location | `_loc` | `auto` or a Go time zone name | Set the location of `time.Time` values read from date and time columns. |
 | Transaction Lock | `_txlock` | <ul><li>immediate</li><li>deferred</li><li>exclusive</li></ul> | Specify locking behavior for transactions. |
 | Writable Schema | `_writable_schema` | `Boolean` | When this pragma is on, the SQLITE_MASTER tables in which database can be changed using ordinary UPDATE, INSERT, and DELETE statements. Warning: misuse of this pragma can easily result in a corrupt database file. |
 | Cache Size | `_cache_size` | `int` | Maximum cache size; default is 2000K (2M). See [PRAGMA cache_size](https://sqlite.org/pragma.html#pragma_cache_size) |
@@ -505,9 +505,17 @@ For an example, see [dinedal/go-sqlite3-extension-functions](https://github.com/
     > See: [#106](https://github.com/mattn/go-sqlite3/issues/106)
     > See also: http://www.limitlessfx.com/cross-compile-golang-app-for-windows-from-linux.html
 
-- Want to get time.Time with current locale
+- How is the time zone selected for `time.Time` values?
 
-    Use `_loc=auto` in SQLite3 filename schema like `file:foo.db?_loc=auto`.
+    The `_loc` DSN option sets the location of `time.Time` values read from
+    date and time columns. For example, `file:foo.db?_loc=auto` uses the
+    process's local time zone and `file:foo.db?_loc=UTC` uses UTC.
+
+    By default, a bound `time.Time` uses the value's existing time zone offset.
+    Pass `t.UTC()` to bind a UTC timestamp with that format. When comparing
+    timestamp text, match the format of the stored values. For example, bind
+    `t.UTC().Format(time.DateTime)` for UTC text stored by `CURRENT_TIMESTAMP`,
+    which uses a layout without an offset.
 
 - Which column declarations are converted to `time.Time`?
 
