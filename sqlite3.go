@@ -135,6 +135,33 @@ _sqlite3_exec(sqlite3* db, const char* pcmd, long long* rowid, long long* change
   return rv;
 }
 
+// Reports whether foreign key enforcement is on. Errs on the side of "on" if
+// the setting cannot be read.
+static int
+_sqlite3_fkeys_enabled(sqlite3* db)
+{
+#ifdef SQLITE_DBCONFIG_ENABLE_FKEY
+  int on = 1;
+  if (sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_FKEY, -1, &on) != SQLITE_OK) {
+    return 1;
+  }
+  return on;
+#else
+  return 1;
+#endif
+}
+
+// Reports whether a statement may be cached: 1 for a read-only statement,
+// 2 for a write prepared while foreign keys are off, 0 otherwise.
+static int
+_sqlite3_stmt_cacheable(sqlite3* db, sqlite3_stmt* stmt)
+{
+  if (sqlite3_stmt_readonly(stmt)) {
+    return 1;
+  }
+  return _sqlite3_fkeys_enabled(db) ? 0 : 2;
+}
+
 // Combined reset + clear_bindings in a single C call to reduce CGO crossings.
 static int
 _sqlite3_reset_clear(sqlite3_stmt* stmt)
@@ -603,6 +630,9 @@ type SQLiteStmt struct {
 	numInput    int32
 	namedParams map[string][3]int
 	cacheKey    string
+	// cachedWrite marks a cached write statement. It was prepared while
+	// foreign keys were off and may only be reused while they still are.
+	cachedWrite bool
 	metadata    *sqliteStmtMetadata
 	// repreps is the statement's cumulative re-prepare count observed
 	// at the last eager first step; a change means SQLite re-prepared
@@ -1794,10 +1824,10 @@ func (d *SQLiteDriver) Open(dsn string) (driver.Conn, error) {
 			cacheSize = &iv
 		}
 
-		// _stmt_cache_size sets the maximum number of read-only prepared
-		// statements cached per connection. Write statements are not
-		// cached. Note that sql.DB is a connection pool, so each
-		// connection maintains its own independent cache.
+		// _stmt_cache_size sets the maximum number of prepared statements
+		// cached per connection. Write statements are cached only while
+		// foreign keys are off. Note that sql.DB is a connection pool, so
+		// each connection maintains its own independent cache.
 		if val := params.Get("_stmt_cache_size"); val != "" {
 			iv, err := strconv.Atoi(val)
 			if err != nil {
@@ -2208,6 +2238,12 @@ func (c *SQLiteConn) takeCachedStmt(query string) *SQLiteStmt {
 		copy(c.stmtCache[i:n-1], c.stmtCache[i+1:n])
 		c.stmtCache[n-1] = nil
 		c.stmtCache = c.stmtCache[:n-1]
+		if s.cachedWrite && C._sqlite3_fkeys_enabled(c.db) != 0 {
+			// Foreign keys were turned on after this write was prepared,
+			// so it has no foreign key checks compiled in.
+			finalizeCachedStmt(s)
+			return nil
+		}
 		// The stmt was marked closed by Close before being cached, and
 		// cls may have been set if Query opened it; reset both so the
 		// caller gets a stmt equivalent to a fresh Prepare.
@@ -2226,16 +2262,20 @@ func (c *SQLiteConn) putCachedStmt(s *SQLiteStmt) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	return c.putCachedStmtLocked(s)
+	cached, _ := c.putCachedStmtLocked(s)
+	return cached
 }
 
-func (c *SQLiteConn) putCachedStmtLocked(s *SQLiteStmt) bool {
+// putCachedStmtLocked resets s and adds it to the cache. If the reset fails,
+// s is not cached and the reset's error is returned: resetting a write whose
+// rows were not all read commits it, and that commit can fail.
+func (c *SQLiteConn) putCachedStmtLocked(s *SQLiteStmt) (bool, error) {
 	if c.db == nil {
-		return false
+		return false, nil
 	}
 	rv := C._sqlite3_reset_clear(s.s)
 	if rv != C.SQLITE_ROW && rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
-		return false
+		return false, c.lastError()
 	}
 	// If full, finalize the LRU entry at index 0 and shift left; the
 	// freed tail slot is immediately reused by the append below.
@@ -2245,7 +2285,7 @@ func (c *SQLiteConn) putCachedStmtLocked(s *SQLiteStmt) bool {
 		c.stmtCache = c.stmtCache[:len(c.stmtCache)-1]
 	}
 	c.stmtCache = append(c.stmtCache, s)
-	return true
+	return true, nil
 }
 
 func (c *SQLiteConn) closeCachedStmtsLocked() {
@@ -2317,14 +2357,21 @@ func (c *SQLiteConn) prepareWithCache(ctx context.Context, query string) (driver
 		return nil, err
 	}
 	ss := stmt.(*SQLiteStmt)
-	// Only cache read-only statements. SQLite compiles foreign key checks
-	// into write statements using the foreign_keys and defer_foreign_keys
-	// settings in force at prepare time, and does not expire them when
-	// defer_foreign_keys resets at the end of a transaction, or when a
-	// "PRAGMA foreign_keys" is prepared but never stepped. A cached write
-	// could then skip a foreign key check.
-	if ss.t == "" && c.stmtCacheEnabled && ss.s != nil && C.sqlite3_stmt_readonly(ss.s) != 0 {
-		ss.cacheKey = query
+	// SQLite compiles foreign key checks into write statements using the
+	// foreign_keys and defer_foreign_keys settings in force at prepare
+	// time, and does not expire them when defer_foreign_keys resets at the
+	// end of a transaction, or when a "PRAGMA foreign_keys" is prepared but
+	// never stepped. A cached write could then skip a foreign key check.
+	// So cache a write only while foreign keys are off: it then has no
+	// checks to get wrong, and takeCachedStmt drops it if they come on.
+	if ss.t == "" && c.stmtCacheEnabled && ss.s != nil {
+		switch C._sqlite3_stmt_cacheable(c.db, ss.s) {
+		case 1:
+			ss.cacheKey = query
+		case 2:
+			ss.cacheKey = query
+			ss.cachedWrite = true
+		}
 	}
 	return ss, nil
 }
@@ -2475,17 +2522,21 @@ func (s *SQLiteStmt) Close() error {
 		s.c = nil
 		return nil
 	}
+	var resetErr error
 	if s.cacheKey != "" {
 		conn.mu.Lock()
 		if conn.db == nil {
 			conn.mu.Unlock()
 			return errors.New("sqlite statement with already closed database connection")
 		}
-		if conn.putCachedStmtLocked(s) {
-			conn.mu.Unlock()
+		cached, err := conn.putCachedStmtLocked(s)
+		conn.mu.Unlock()
+		if cached {
 			return nil
 		}
-		conn.mu.Unlock()
+		// sqlite3_finalize after a failed reset returns SQLITE_OK, so
+		// report the reset's error instead.
+		resetErr = err
 	} else if !conn.dbConnOpen() {
 		return errors.New("sqlite statement with already closed database connection")
 	}
@@ -2493,6 +2544,9 @@ func (s *SQLiteStmt) Close() error {
 	s.c = nil
 	s.freeScratch()
 	rv := C.sqlite3_finalize(stmt)
+	if resetErr != nil {
+		return resetErr
+	}
 	if rv != C.SQLITE_OK {
 		return conn.lastError()
 	}

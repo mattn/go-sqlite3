@@ -10,6 +10,8 @@ package sqlite3
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"reflect"
@@ -352,9 +354,9 @@ func TestStmtCacheForeignKeys(t *testing.T) {
 		})
 	}
 
-	t.Run("readonly", func(t *testing.T) {
+	t.Run("writes", func(t *testing.T) {
 		d := SQLiteDriver{}
-		conn, err := d.Open(":memory:?_stmt_cache_size=4")
+		conn, err := d.Open(":memory:?_stmt_cache_size=8")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -363,7 +365,9 @@ func TestStmtCacheForeignKeys(t *testing.T) {
 		if !c.stmtCacheEnabled {
 			t.Skip("statement cache disabled on this SQLite runtime")
 		}
-		if _, err := c.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY)", nil); err != nil {
+		// Set foreign_keys explicitly: the sqlite_foreign_keys build tag
+		// turns it on by default.
+		if _, err := c.Exec("PRAGMA foreign_keys=OFF; CREATE TABLE t (id INTEGER PRIMARY KEY)", nil); err != nil {
 			t.Fatal(err)
 		}
 		ctx := context.Background()
@@ -380,14 +384,28 @@ func TestStmtCacheForeignKeys(t *testing.T) {
 		const sel = "SELECT id FROM t"
 		const ins = "INSERT INTO t (id) VALUES (?)"
 		const del = "DELETE FROM t WHERE id = ?"
+
+		// Foreign keys off: writes have no foreign key checks to get
+		// wrong, so they are cached along with reads.
 		prepareAndClose(sel)
 		prepareAndClose(ins)
+		if cacheCount(c, sel) != 1 || cacheCount(c, ins) != 1 {
+			t.Fatalf("SELECT and INSERT should be cached with foreign keys off, got %#v", cacheKeys(c))
+		}
+
+		// Foreign keys on: the cached write is dropped instead of reused,
+		// and new writes are not cached. Reads still are.
+		if _, err := c.Exec("PRAGMA foreign_keys=ON", nil); err != nil {
+			t.Fatal(err)
+		}
+		prepareAndClose(ins)
 		prepareAndClose(del)
+		prepareAndClose(sel)
 		if cacheCount(c, sel) != 1 {
-			t.Fatalf("SELECT should be cached, got %#v", cacheKeys(c))
+			t.Fatalf("SELECT should stay cached, got %#v", cacheKeys(c))
 		}
 		if cacheCount(c, ins) != 0 || cacheCount(c, del) != 0 {
-			t.Fatalf("write statements should not be cached, got %#v", cacheKeys(c))
+			t.Fatalf("writes should not be cached with foreign keys on, got %#v", cacheKeys(c))
 		}
 	})
 }
@@ -430,4 +448,67 @@ func cacheCount(c *SQLiteConn, q string) int {
 		}
 	}
 	return n
+}
+
+// TestStmtCacheCloseReportsResetError verifies that closing a cached write
+// reports the error from the reset that ends it. Resetting an INSERT ...
+// RETURNING whose rows were not all read commits it, and in rollback journal
+// mode that commit gets SQLITE_BUSY while another connection reads. The
+// error must not be lost when the statement is finalized instead of cached.
+func TestStmtCacheCloseReportsResetError(t *testing.T) {
+	if _, n, _ := Version(); n < 3035000 {
+		t.Skip("RETURNING needs SQLite 3.35.0")
+	}
+	path := filepath.Join(t.TempDir(), "busy.db")
+	d := SQLiteDriver{}
+	open := func(dsn string) *SQLiteConn {
+		t.Helper()
+		conn, err := d.Open(dsn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close() })
+		return conn.(*SQLiteConn)
+	}
+	w := open("file:" + path + "?_journal_mode=DELETE&_busy_timeout=0&_foreign_keys=0&_stmt_cache_size=4")
+	if !w.stmtCacheEnabled {
+		t.Skip("statement cache disabled on this SQLite runtime")
+	}
+	if _, err := w.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY)", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold a read lock from another connection.
+	r := open("file:" + path + "?_journal_mode=DELETE&_busy_timeout=0")
+	if _, err := r.Exec("BEGIN; SELECT * FROM t", nil); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	rows, err := r.query(ctx, "SELECT count(*) FROM t", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	if err := rows.Next(make([]driver.Value, 1)); err != nil {
+		t.Fatal(err)
+	}
+
+	const ins = "INSERT INTO t (id) VALUES (1), (2) RETURNING id"
+	wrows, err := w.query(ctx, ins, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wrows.Next(make([]driver.Value, 1)); err != nil {
+		t.Fatal(err)
+	}
+	err = wrows.Close()
+	if err == nil {
+		t.Fatal("Close succeeded although the commit could not get its lock")
+	}
+	if !errors.Is(err, ErrBusy) {
+		t.Fatalf("Close error = %v, want SQLITE_BUSY", err)
+	}
+	if cacheCount(w, ins) != 0 {
+		t.Fatalf("a statement whose reset failed should not be cached, got %#v", cacheKeys(w))
+	}
 }
