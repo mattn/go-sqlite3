@@ -1763,9 +1763,10 @@ func (d *SQLiteDriver) Open(dsn string) (driver.Conn, error) {
 			cacheSize = &iv
 		}
 
-		// _stmt_cache_size sets the maximum number of prepared statements
-		// cached per connection. Note that sql.DB is a connection pool, so
-		// each connection maintains its own independent cache.
+		// _stmt_cache_size sets the maximum number of read-only prepared
+		// statements cached per connection. Write statements are not
+		// cached. Note that sql.DB is a connection pool, so each
+		// connection maintains its own independent cache.
 		if val := params.Get("_stmt_cache_size"); val != "" {
 			iv, err := strconv.Atoi(val)
 			if err != nil {
@@ -2276,7 +2277,13 @@ func (c *SQLiteConn) prepareWithCache(ctx context.Context, query string) (driver
 		return nil, err
 	}
 	ss := stmt.(*SQLiteStmt)
-	if ss.t == "" && c.stmtCacheEnabled {
+	// Only cache read-only statements. SQLite compiles foreign key checks
+	// into write statements using the foreign_keys and defer_foreign_keys
+	// settings in force at prepare time, and does not expire them when
+	// defer_foreign_keys resets at the end of a transaction, or when a
+	// "PRAGMA foreign_keys" is prepared but never stepped. A cached write
+	// could then skip a foreign key check.
+	if ss.t == "" && c.stmtCacheEnabled && ss.s != nil && C.sqlite3_stmt_readonly(ss.s) != 0 {
 		ss.cacheKey = query
 	}
 	return ss, nil
