@@ -103,33 +103,29 @@ func readZipFile(r *zip.Reader, name string) ([]byte, error) {
 	return nil, fmt.Errorf("%s not found in sqlite-src", name)
 }
 
-// extractVec1 writes ext/vec1/vec1.c from the SQLite source tree to dst,
-// which sqlite3_opt_vec1_*.c include.
-func extractVec1(rSource *zip.Reader, dst string) error {
+// buildVec1 returns ext/vec1/vec1.c from the SQLite source tree, prepared
+// for sqlite3-vec1.h, which sqlite3_opt_vec1_*.c include.
+func buildVec1(rSource *zip.Reader) ([]byte, error) {
 	version, err := readZipFile(rSource, "VERSION")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	vec1, err := readZipFile(rSource, "ext/vec1/vec1.c")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	// Build against the bundled header, or the system one with libsqlite3,
 	// like the rest of the package.
 	const include = "#include \"sqlite3.h\"\n"
 	if bytes.Count(vec1, []byte(include)) != 1 {
-		return fmt.Errorf("vec1.c: expected one %q", strings.TrimSpace(include))
+		return nil, fmt.Errorf("vec1.c: expected one %q", strings.TrimSpace(include))
 	}
 	vec1 = bytes.Replace(vec1, []byte(include), []byte("#ifndef USE_LIBSQLITE3\n#include \"sqlite3-binding.h\"\n#else\n#include <sqlite3.h>\n#endif\n"), 1)
 	var buf bytes.Buffer
 	fmt.Fprintf(&buf, "/* Imported from sqlite/ext/vec1/vec1.c (SQLite %s).\n", strings.TrimSpace(string(version)))
 	buf.WriteString("** Do not edit; included by sqlite3_opt_vec1_*.c. */\n")
 	buf.Write(vec1)
-	if err := os.WriteFile(dst, buf.Bytes(), 0644); err != nil {
-		return err
-	}
-	fmt.Printf("Extracted: %v\n", filepath.Base(dst))
-	return nil
+	return buf.Bytes(), nil
 }
 
 func mergeFile(src string, dst string) error {
@@ -204,6 +200,13 @@ func main() {
 
 	// Create Source Zip Reader
 	rSource, err := zip.NewReader(bytes.NewReader(source), int64(len(source)))
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	// Prepare vec1 before replacing any file, so a source that cannot be
+	// used leaves the tree unchanged.
+	vec1, err := buildVec1(rSource)
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -289,10 +292,12 @@ func main() {
 		fmt.Printf("Extracted: %v\n", filepath.Base(f.Name()))
 	}
 
-	// Extract the vec1 extension, which is not part of the amalgamation.
-	if err := extractVec1(rSource, filepath.Join(basedir, "sqlite3-vec1.h")); err != nil {
+	// Write the vec1 extension, which is not part of the amalgamation.
+	vec1Path := filepath.Join(basedir, "sqlite3-vec1.h")
+	if err := os.WriteFile(vec1Path, vec1, 0644); err != nil {
 		log.Fatal(err)
 	}
+	fmt.Printf("Extracted: %v\n", filepath.Base(vec1Path))
 
 	//Extract Source
 	//for _, zf := range rSource.File {
