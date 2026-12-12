@@ -114,6 +114,13 @@ func extractVec1(rSource *zip.Reader, dst string) error {
 	if err != nil {
 		return err
 	}
+	// Build against the bundled header, or the system one with libsqlite3,
+	// like the rest of the package.
+	const include = "#include \"sqlite3.h\"\n"
+	if bytes.Count(vec1, []byte(include)) != 1 {
+		return fmt.Errorf("vec1.c: expected one %q", strings.TrimSpace(include))
+	}
+	vec1 = bytes.Replace(vec1, []byte(include), []byte("#ifndef USE_LIBSQLITE3\n#include \"sqlite3-binding.h\"\n#else\n#include <sqlite3.h>\n#endif\n"), 1)
 	var buf bytes.Buffer
 	fmt.Fprintf(&buf, "/* Imported from sqlite/ext/vec1/vec1.c (SQLite %s).\n", strings.TrimSpace(string(version)))
 	buf.WriteString("** Do not edit; included by sqlite3_opt_vec1_*.c. */\n")
