@@ -77,6 +77,13 @@ func download(prefix string) (url string, content []byte, err error) {
 	return url, content, nil
 }
 
+// archiveVersion returns the version number in an archive URL such as
+// https://www.sqlite.org/2026/sqlite-src-3550000.zip.
+func archiveVersion(url string) string {
+	name := strings.TrimSuffix(path.Base(url), ".zip")
+	return name[strings.LastIndex(name, "-")+1:]
+}
+
 // readZipFile returns the content of name, relative to the top directory of
 // the sqlite-src zip r.
 func readZipFile(r *zip.Reader, name string) ([]byte, error) {
@@ -165,15 +172,21 @@ func main() {
 	basedir := filepath.Dir(filepath.Dir(file))
 
 	// Download Amalgamation
-	_, amalgamation, err := download("sqlite-amalgamation-")
+	amalgamationURL, amalgamation, err := download("sqlite-amalgamation-")
 	if err != nil {
 		log.Fatalf("Failed to download: sqlite-amalgamation; %s", err)
 	}
 
 	// Download Source
-	_, source, err := download("sqlite-src-")
+	sourceURL, source, err := download("sqlite-src-")
 	if err != nil {
 		log.Fatalf("Failed to download: sqlite-src; %s", err)
+	}
+
+	// Each download reads download.html again, so a release published in
+	// between could pair different versions.
+	if a, s := archiveVersion(amalgamationURL), archiveVersion(sourceURL); a == "" || a != s {
+		log.Fatalf("Archive versions differ: %s and %s", amalgamationURL, sourceURL)
 	}
 
 	// Create Amalgamation Zip Reader
