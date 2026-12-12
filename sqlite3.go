@@ -2254,28 +2254,14 @@ func (c *SQLiteConn) takeCachedStmt(query string) *SQLiteStmt {
 	return nil
 }
 
+// putCachedStmt adds s, which the caller has already reset, to the cache.
+// The reset must happen without c.mu held: resetting a write whose rows were
+// not all read commits it, and the commit hook may call back into c.
 func (c *SQLiteConn) putCachedStmt(s *SQLiteStmt) bool {
-	if c == nil || s == nil || s.s == nil || s.cacheKey == "" {
-		return false
-	}
-
 	c.mu.Lock()
 	defer c.mu.Unlock()
-
-	cached, _ := c.putCachedStmtLocked(s)
-	return cached
-}
-
-// putCachedStmtLocked resets s and adds it to the cache. If the reset fails,
-// s is not cached and the reset's error is returned: resetting a write whose
-// rows were not all read commits it, and that commit can fail.
-func (c *SQLiteConn) putCachedStmtLocked(s *SQLiteStmt) (bool, error) {
 	if c.db == nil {
-		return false, nil
-	}
-	rv := C._sqlite3_reset_clear(s.s)
-	if rv != C.SQLITE_ROW && rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
-		return false, c.lastError()
+		return false
 	}
 	// If full, finalize the LRU entry at index 0 and shift left; the
 	// freed tail slot is immediately reused by the append below.
@@ -2285,7 +2271,7 @@ func (c *SQLiteConn) putCachedStmtLocked(s *SQLiteStmt) (bool, error) {
 		c.stmtCache = c.stmtCache[:len(c.stmtCache)-1]
 	}
 	c.stmtCache = append(c.stmtCache, s)
-	return true, nil
+	return true
 }
 
 func (c *SQLiteConn) closeCachedStmtsLocked() {
@@ -2522,23 +2508,20 @@ func (s *SQLiteStmt) Close() error {
 		s.c = nil
 		return nil
 	}
+	if !conn.dbConnOpen() {
+		return errors.New("sqlite statement with already closed database connection")
+	}
 	var resetErr error
 	if s.cacheKey != "" {
-		conn.mu.Lock()
-		if conn.db == nil {
-			conn.mu.Unlock()
-			return errors.New("sqlite statement with already closed database connection")
-		}
-		cached, err := conn.putCachedStmtLocked(s)
-		conn.mu.Unlock()
-		if cached {
+		// Reset without conn.mu held: it may commit and run the commit hook.
+		rv := C._sqlite3_reset_clear(stmt)
+		if rv != C.SQLITE_ROW && rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
+			// sqlite3_finalize after a failed reset returns SQLITE_OK,
+			// so report the reset's error instead.
+			resetErr = conn.lastError()
+		} else if conn.putCachedStmt(s) {
 			return nil
 		}
-		// sqlite3_finalize after a failed reset returns SQLITE_OK, so
-		// report the reset's error instead.
-		resetErr = err
-	} else if !conn.dbConnOpen() {
-		return errors.New("sqlite statement with already closed database connection")
 	}
 	s.s = nil
 	s.c = nil
