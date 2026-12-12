@@ -16,13 +16,13 @@ fi
 
 if [ "$VERSION" = "$CURRENT_VERSION" ]; then
   echo "Already up to date: version $VERSION"
-  git checkout -- sqlite3-binding.c sqlite3-binding.h sqlite3ext.h
+  git checkout -- sqlite3-binding.c sqlite3-binding.h sqlite3ext.h sqlite3-vec1.h
   exit 0
 fi
 
 git branch -d "sqlite-amalgamation-$VERSION" 2>/dev/null || true
 git checkout -b "sqlite-amalgamation-$VERSION"
-git commit -m "Upgrade SQLite to version $VERSION" sqlite3-binding.c sqlite3-binding.h sqlite3ext.h
+git commit -m "Upgrade SQLite to version $VERSION" sqlite3-binding.c sqlite3-binding.h sqlite3ext.h sqlite3-vec1.h
 git push origin HEAD
 
 MAJOR=$(echo $VERSION | cut -c1)

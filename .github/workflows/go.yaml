@@ -49,6 +49,9 @@ jobs:
       - name: 'Tags: vacuum'
         run: go-acc . -- -race -v -tags "sqlite_vacuum_full"
 
+      - name: 'Tags: vec1'
+        run: go test -race -v -tags "sqlite_vec1" -run 'Vec1' .
+
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v5
         with:
@@ -104,6 +107,10 @@ jobs:
 
       - name: 'Tags: vacuum'
         run: go build -race -v -tags "sqlite_vacuum_full"
+        shell: msys2 {0}
+
+      - name: 'Tags: vec1'
+        run: go build -race -v -tags "sqlite_vec1"
         shell: msys2 {0}
 
       - name: Upload coverage to Codecov
@@ -163,6 +170,12 @@ jobs:
         run: |
           export PATH="/clangarm64/bin:$PATH" CC=aarch64-w64-mingw32-clang
           go build -v -tags "sqlite_vacuum_full"
+        shell: msys2 {0}
+
+      - name: 'Tags: vec1'
+        run: |
+          export PATH="/clangarm64/bin:$PATH" CC=aarch64-w64-mingw32-clang
+          go build -v -tags "sqlite_vec1"
         shell: msys2 {0}
 
 # based on: github.com/koron-go/_skeleton/.github/workflows/go.yml
