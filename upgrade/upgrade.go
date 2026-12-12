@@ -77,6 +77,47 @@ func download(prefix string) (url string, content []byte, err error) {
 	return url, content, nil
 }
 
+// readZipFile returns the content of name, relative to the top directory of
+// the sqlite-src zip r.
+func readZipFile(r *zip.Reader, name string) ([]byte, error) {
+	for _, zf := range r.File {
+		_, rel, ok := strings.Cut(zf.Name, "/")
+		if !ok || rel != name {
+			continue
+		}
+		zr, err := zf.Open()
+		if err != nil {
+			return nil, err
+		}
+		b, err := io.ReadAll(zr)
+		zr.Close()
+		return b, err
+	}
+	return nil, fmt.Errorf("%s not found in sqlite-src", name)
+}
+
+// extractVec1 writes ext/vec1/vec1.c from the SQLite source tree to dst,
+// which sqlite3_opt_vec1_*.c include.
+func extractVec1(rSource *zip.Reader, dst string) error {
+	version, err := readZipFile(rSource, "VERSION")
+	if err != nil {
+		return err
+	}
+	vec1, err := readZipFile(rSource, "ext/vec1/vec1.c")
+	if err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "/* Imported from sqlite/ext/vec1/vec1.c (SQLite %s).\n", strings.TrimSpace(string(version)))
+	buf.WriteString("** Do not edit; included by sqlite3_opt_vec1_*.c. */\n")
+	buf.Write(vec1)
+	if err := os.WriteFile(dst, buf.Bytes(), 0644); err != nil {
+		return err
+	}
+	fmt.Printf("Extracted: %v\n", filepath.Base(dst))
+	return nil
+}
+
 func mergeFile(src string, dst string) error {
 	// Open destination
 	fdst, err := os.OpenFile(dst, os.O_APPEND|os.O_WRONLY, 0666)
@@ -130,10 +171,10 @@ func main() {
 	}
 
 	// Download Source
-	//_, source, err := download("sqlite-src-")
-	//if err != nil {
-	//	log.Fatalf("Failed to download: sqlite-src; %s", err)
-	//}
+	_, source, err := download("sqlite-src-")
+	if err != nil {
+		log.Fatalf("Failed to download: sqlite-src; %s", err)
+	}
 
 	// Create Amalgamation Zip Reader
 	rAmalgamation, err := zip.NewReader(bytes.NewReader(amalgamation), int64(len(amalgamation)))
@@ -142,10 +183,10 @@ func main() {
 	}
 
 	// Create Source Zip Reader
-	//rSource, err := zip.NewReader(bytes.NewReader(source), int64(len(source)))
-	//if err != nil {
-	//	log.Fatal(err)
-	//}
+	rSource, err := zip.NewReader(bytes.NewReader(source), int64(len(source)))
+	if err != nil {
+		log.Fatal(err)
+	}
 
 	// Extract Amalgamation
 	for _, zf := range rAmalgamation.File {
@@ -226,6 +267,11 @@ func main() {
 			log.Fatal(err)
 		}
 		fmt.Printf("Extracted: %v\n", filepath.Base(f.Name()))
+	}
+
+	// Extract the vec1 extension, which is not part of the amalgamation.
+	if err := extractVec1(rSource, filepath.Join(basedir, "sqlite3-vec1.h")); err != nil {
+		log.Fatal(err)
 	}
 
 	//Extract Source
