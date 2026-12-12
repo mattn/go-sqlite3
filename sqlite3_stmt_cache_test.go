@@ -17,6 +17,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestStmtCacheLRUEviction verifies that when the prepared-statement cache is
@@ -510,5 +511,63 @@ func TestStmtCacheCloseReportsResetError(t *testing.T) {
 	}
 	if cacheCount(w, ins) != 0 {
 		t.Fatalf("a statement whose reset failed should not be cached, got %#v", cacheKeys(w))
+	}
+}
+
+func TestStmtCacheCloseCommitHookCallsConn(t *testing.T) {
+	if _, n, _ := Version(); n < 3035000 {
+		t.Skip("RETURNING needs SQLite 3.35.0")
+	}
+	d := SQLiteDriver{}
+	conn, err := d.Open("file:commithook?mode=memory&_foreign_keys=0&_stmt_cache_size=4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := conn.(*SQLiteConn)
+	if !c.stmtCacheEnabled {
+		conn.Close()
+		t.Skip("statement cache disabled on this SQLite runtime")
+	}
+	if _, err := c.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY)", nil); err != nil {
+		t.Fatal(err)
+	}
+	commits := 0
+	c.RegisterCommitHook(func() int {
+		// Closing rows below commits from inside the reset; the hook
+		// must be able to use the connection.
+		c.AutoCommit()
+		commits++
+		return 0
+	})
+
+	const ins = "INSERT INTO t (id) VALUES (1), (2) RETURNING id"
+	done := make(chan error, 1)
+	go func() {
+		rows, err := c.query(context.Background(), ins, nil)
+		if err != nil {
+			done <- err
+			return
+		}
+		if err := rows.Next(make([]driver.Value, 1)); err != nil {
+			done <- err
+			return
+		}
+		done <- rows.Close()
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(10 * time.Second):
+		// Leave conn open: closing it would block on the deadlock too.
+		t.Fatal("Close deadlocked when the commit hook called AutoCommit")
+	}
+	defer conn.Close()
+	if commits != 1 {
+		t.Fatalf("commit hook ran %d times, want 1", commits)
+	}
+	if cacheCount(c, ins) != 1 {
+		t.Fatalf("statement should be cached, got %#v", cacheKeys(c))
 	}
 }
