@@ -2703,6 +2703,9 @@ func (s *SQLiteStmt) Query(args []driver.Value) (driver.Rows, error) {
 }
 
 func (s *SQLiteStmt) query(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
+	if s.s == nil {
+		return &SQLiteRows{s: nil, nc: 0, cls: s.cls, ctx: ctx}, nil
+	}
 	rows := &SQLiteRows{
 		s:           s,
 		cls:         s.cls,
@@ -2892,6 +2895,9 @@ func (s *SQLiteStmt) exec(ctx context.Context, args []driver.NamedValue) (driver
 }
 
 func (s *SQLiteStmt) execSync(args []driver.NamedValue) (driver.Result, error) {
+	if s.s == nil {
+		return &SQLiteResult{id: 0, changes: 0}, nil
+	}
 	if err := s.bind(args); err != nil {
 		C._sqlite3_reset_clear(s.s)
 		return nil, err
@@ -2920,6 +2926,9 @@ func (s *SQLiteStmt) execSync(args []driver.NamedValue) (driver.Result, error) {
 //
 // See: https://sqlite.org/c3ref/stmt_readonly.html
 func (s *SQLiteStmt) Readonly() bool {
+	if s.s == nil {
+		return true
+	}
 	return C.sqlite3_stmt_readonly(s.s) == 1
 }
 
@@ -3242,7 +3251,7 @@ func (rc *SQLiteRows) readStepResult(dest []driver.Value, rv C.int, filled bool)
 		if rv != C.SQLITE_OK {
 			return rc.s.c.lastError()
 		}
-		return nil
+		return io.EOF
 	}
 
 	rc.declTypes()
