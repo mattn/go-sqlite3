@@ -3193,3 +3193,273 @@ func TestConnMethodsDuringClose(t *testing.T) {
 		t.Error("the rollback hook did not run")
 	}
 }
+
+func TestExecReturningCommitError(t *testing.T) {
+	if _, n, _ := Version(); n < 3035000 {
+		t.Skip("RETURNING needs SQLite 3.35.0")
+	}
+
+	t.Run("commit_hook", func(t *testing.T) {
+		conn, err := (&SQLiteDriver{}).Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		c := conn.(*SQLiteConn)
+		if _, err := c.Exec(`
+			CREATE TABLE t (id INTEGER PRIMARY KEY);
+			CREATE TABLE log (v TEXT);
+		`, nil); err != nil {
+			t.Fatal(err)
+		}
+		c.RegisterCommitHook(func() int { return 1 })
+
+		_, err = c.Exec("INSERT INTO t (id) VALUES (1) RETURNING id", nil)
+		if !errors.Is(err, ErrConstraintCommitHook) {
+			t.Fatalf("single-stmt Exec error = %v, want ErrConstraintCommitHook", err)
+		}
+
+		_, err = c.Exec("INSERT INTO t (id) VALUES (2) RETURNING id; INSERT INTO log (v) VALUES ('ran')", nil)
+		if !errors.Is(err, ErrConstraintCommitHook) {
+			t.Fatalf("multi-stmt Exec error = %v, want ErrConstraintCommitHook", err)
+		}
+
+		c.RegisterCommitHook(nil)
+		assertCount := func(table string) {
+			t.Helper()
+			rows, err := c.Query("SELECT COUNT(*) FROM "+table, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rows.Close()
+			vals := make([]driver.Value, 1)
+			if err := rows.Next(vals); err != nil {
+				t.Fatal(err)
+			}
+			if vals[0] != int64(0) {
+				t.Fatalf("COUNT(*) FROM %s = %v, want 0", table, vals[0])
+			}
+		}
+		assertCount("t")
+		assertCount("log")
+	})
+
+	t.Run("deferred_fk", func(t *testing.T) {
+		db, err := sql.Open("sqlite3", ":memory:?_foreign_keys=1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+		if _, err := db.Exec(`
+			CREATE TABLE p (id INTEGER PRIMARY KEY);
+			CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED);
+		`); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := db.Exec("INSERT INTO c (id, pid) VALUES (1, 999) RETURNING id"); !errors.Is(err, ErrConstraintForeignKey) {
+			t.Fatalf("no-args Exec error = %v, want ErrConstraintForeignKey", err)
+		}
+		if _, err := db.Exec("INSERT INTO c (id, pid) VALUES (?, ?) RETURNING id", 2, 999); !errors.Is(err, ErrConstraintForeignKey) {
+			t.Fatalf("with-args Exec error = %v, want ErrConstraintForeignKey", err)
+		}
+
+		var n int
+		if err := db.QueryRow("SELECT COUNT(*) FROM c").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			t.Fatalf("COUNT(*) FROM c = %d, want 0", n)
+		}
+	})
+
+	t.Run("busy", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "busy.db")
+		d := SQLiteDriver{}
+		wConn, err := d.Open("file:" + path + "?_journal_mode=DELETE&_busy_timeout=0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wConn.Close()
+		w := wConn.(*SQLiteConn)
+		if _, err := w.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY)", nil); err != nil {
+			t.Fatal(err)
+		}
+
+		// Hold a read lock from another connection.
+		rConn, err := d.Open("file:" + path + "?_journal_mode=DELETE&_busy_timeout=0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rConn.Close()
+		r := rConn.(*SQLiteConn)
+		if _, err := r.Exec("BEGIN; SELECT * FROM t", nil); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := r.Query("SELECT COUNT(*) FROM t", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		if err := rows.Next(make([]driver.Value, 1)); err != nil {
+			t.Fatal(err)
+		}
+
+		if _, err := w.Exec("INSERT INTO t (id) VALUES (1), (2) RETURNING id", nil); !errors.Is(err, ErrBusy) {
+			t.Fatalf("no-args Exec error = %v, want ErrBusy", err)
+		}
+	})
+}
+
+func TestExecReturningRowsAffected(t *testing.T) {
+	if _, n, _ := Version(); n < 3035000 {
+		t.Skip("RETURNING needs SQLite 3.35.0")
+	}
+
+	openSeeded := func(t *testing.T) *sql.DB {
+		t.Helper()
+		db, err := sql.Open("sqlite3", ":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { db.Close() })
+		db.SetMaxOpenConns(1)
+		if _, err := db.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)"); err != nil {
+			t.Fatal(err)
+		}
+		// Seed with 1 row so stale sqlite3_changes() values are non-zero.
+		if _, err := db.Exec("INSERT INTO t (v) VALUES ('seed')"); err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+
+	check := func(t *testing.T, name string, res sql.Result, err error, wantChanges int64, wantID int64) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		gotChanges, err := res.RowsAffected()
+		if err != nil {
+			t.Fatalf("%s RowsAffected: %v", name, err)
+		}
+		if gotChanges != wantChanges {
+			t.Fatalf("%s RowsAffected = %d, want %d", name, gotChanges, wantChanges)
+		}
+		if wantID > 0 {
+			gotID, err := res.LastInsertId()
+			if err != nil {
+				t.Fatalf("%s LastInsertId: %v", name, err)
+			}
+			if gotID != wantID {
+				t.Fatalf("%s LastInsertId = %d, want %d", name, gotID, wantID)
+			}
+		}
+	}
+
+	t.Run("no_args", func(t *testing.T) {
+		db := openSeeded(t)
+
+		res, err := db.Exec("INSERT INTO t (v) VALUES ('a'), ('b') RETURNING id")
+		check(t, "INSERT RETURNING", res, err, 2, 3)
+
+		res, err = db.Exec("UPDATE t SET v = 'all' RETURNING id")
+		check(t, "UPDATE RETURNING", res, err, 3, 0)
+
+		res, err = db.Exec("DELETE FROM t WHERE id > 1 RETURNING id")
+		check(t, "DELETE RETURNING", res, err, 2, 0)
+
+		res, err = db.Exec("INSERT INTO t (v) VALUES ('c1'), ('c2'), ('c3') RETURNING id; -- trailing")
+		check(t, "INSERT RETURNING trailing comment", res, err, 3, 6)
+
+		res, err = db.Exec("DELETE FROM t WHERE id = -1 RETURNING id")
+		check(t, "DELETE RETURNING 0 rows", res, err, 0, 0)
+	})
+
+	t.Run("with_args", func(t *testing.T) {
+		db := openSeeded(t)
+
+		res, err := db.Exec("INSERT INTO t (v) VALUES (?), (?), (?) RETURNING id", "c", "d", "e")
+		check(t, "INSERT RETURNING", res, err, 3, 4)
+
+		stmt, err := db.Prepare("UPDATE t SET v = ? WHERE id <= ? RETURNING id")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stmt.Close()
+		res, err = stmt.Exec("upd", 2)
+		check(t, "stmt UPDATE RETURNING", res, err, 2, 0)
+
+		res, err = db.Exec("DELETE FROM t WHERE id > ? RETURNING id", 1)
+		check(t, "DELETE RETURNING", res, err, 3, 0)
+	})
+
+	t.Run("tx", func(t *testing.T) {
+		db := openSeeded(t)
+
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := tx.Exec("INSERT INTO t (v) VALUES ('tx1'), ('tx2') RETURNING id")
+		check(t, "tx no-args INSERT RETURNING", res, err, 2, 3)
+
+		res, err = tx.Exec("DELETE FROM t WHERE v = ? RETURNING id", "tx1")
+		check(t, "tx args DELETE RETURNING", res, err, 1, 0)
+
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestMultiStmtQueryReturningCommitError(t *testing.T) {
+	if _, n, _ := Version(); n < 3035000 {
+		t.Skip("RETURNING needs SQLite 3.35.0")
+	}
+
+	t.Run("deferred_fk", func(t *testing.T) {
+		db, err := sql.Open("sqlite3", ":memory:?_foreign_keys=1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		db.SetMaxOpenConns(1)
+		if _, err := db.Exec(`
+			CREATE TABLE p (id INTEGER PRIMARY KEY);
+			CREATE TABLE c (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id) DEFERRABLE INITIALLY DEFERRED);
+		`); err != nil {
+			t.Fatal(err)
+		}
+
+		rows, err := db.Query("INSERT INTO c (id, pid) VALUES (1, 999) RETURNING id; SELECT 42")
+		if rows != nil {
+			rows.Close()
+		}
+		if !errors.Is(err, ErrConstraintForeignKey) {
+			t.Fatalf("multi-stmt Query error = %v, want ErrConstraintForeignKey", err)
+		}
+	})
+
+	t.Run("commit_hook", func(t *testing.T) {
+		conn, err := (&SQLiteDriver{}).Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		c := conn.(*SQLiteConn)
+		if _, err := c.Exec("CREATE TABLE t (id INTEGER PRIMARY KEY)", nil); err != nil {
+			t.Fatal(err)
+		}
+		c.RegisterCommitHook(func() int { return 1 })
+
+		rows, err := c.Query("INSERT INTO t (id) VALUES (1) RETURNING id; SELECT 42", nil)
+		if rows != nil {
+			rows.Close()
+		}
+		if !errors.Is(err, ErrConstraintCommitHook) {
+			t.Fatalf("multi-stmt Query error = %v, want ErrConstraintCommitHook", err)
+		}
+	})
+}
