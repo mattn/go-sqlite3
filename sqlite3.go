@@ -174,9 +174,54 @@ _sqlite3_reset_clear(sqlite3_stmt* stmt)
 
 #ifdef SQLITE_ENABLE_UNLOCK_NOTIFY
 extern int _sqlite3_step_blocking(sqlite3_stmt *stmt);
-extern int _sqlite3_step_row_blocking(sqlite3_stmt* stmt, long long* rowid, long long* changes);
 extern int _sqlite3_prepare_v2_blocking(sqlite3 *db, const char *zSql, int nBytes, sqlite3_stmt **ppStmt, const char **pzTail);
+
+static int
+_sqlite3_step_internal(sqlite3_stmt *stmt)
+{
+  return _sqlite3_step_blocking(stmt);
+}
+
+static int
+_sqlite3_prepare_v2_internal(sqlite3 *db, const char *zSql, int nBytes, sqlite3_stmt **ppStmt, const char **pzTail)
+{
+  return _sqlite3_prepare_v2_blocking(db, zSql, nBytes, ppStmt, pzTail);
+}
+
+#else
+static int
+_sqlite3_step_internal(sqlite3_stmt *stmt)
+{
+  return sqlite3_step(stmt);
+}
+
+static int
+_sqlite3_prepare_v2_internal(sqlite3 *db, const char *zSql, int nBytes, sqlite3_stmt **ppStmt, const char **pzTail)
+{
+  return sqlite3_prepare_v2(db, zSql, nBytes, ppStmt, pzTail);
+}
 #endif
+
+// Step and reset a statement for Exec, then read rowid and changes.
+// Resetting on the success path commits an autocommit/implicit transaction
+// promptly (#912) and updates sqlite3_changes() for statements that stop at
+// SQLITE_ROW (such as INSERT/UPDATE/DELETE ... RETURNING).
+static int
+_sqlite3_step_row_internal(sqlite3_stmt* stmt, long long* rowid, long long* changes)
+{
+  int rv = _sqlite3_step_internal(stmt);
+  if (rv != SQLITE_ROW && rv != SQLITE_OK && rv != SQLITE_DONE) {
+    return rv;
+  }
+  rv = sqlite3_reset(stmt);
+  if (rv != SQLITE_OK) {
+    return rv;
+  }
+  sqlite3* db = sqlite3_db_handle(stmt);
+  *rowid = (long long) sqlite3_last_insert_rowid(db);
+  *changes = (long long) sqlite3_changes(db);
+  return SQLITE_OK;
+}
 
 // Combined prepare+step+finalize for simple exec without parameters.
 // Reduces CGO crossings from ~6 to 1 for the common no-args exec case.
@@ -186,11 +231,7 @@ _sqlite3_exec_no_args(sqlite3* db, const char* zSql, int nBytes, long long* rowi
   sqlite3_stmt *stmt = 0;
   const char *tail = 0;
   *nParams = 0;
-#ifdef SQLITE_ENABLE_UNLOCK_NOTIFY
-  int rv = _sqlite3_prepare_v2_blocking(db, zSql, nBytes, &stmt, &tail);
-#else
-  int rv = sqlite3_prepare_v2(db, zSql, nBytes, &stmt, &tail);
-#endif
+  int rv = _sqlite3_prepare_v2_internal(db, zSql, nBytes, &stmt, &tail);
   if (rv != SQLITE_OK) {
     *pzTail = 0;
     return rv;
@@ -210,61 +251,22 @@ _sqlite3_exec_no_args(sqlite3* db, const char* zSql, int nBytes, long long* rowi
     *pzTail = 0;
     return SQLITE_OK;
   }
-#ifdef SQLITE_ENABLE_UNLOCK_NOTIFY
-  rv = _sqlite3_step_row_blocking(stmt, rowid, changes);
-#else
-  rv = sqlite3_step(stmt);
-  *rowid = (long long) sqlite3_last_insert_rowid(db);
-  *changes = (long long) sqlite3_changes(db);
-#endif
-  sqlite3_finalize(stmt);
+  rv = _sqlite3_step_internal(stmt);
+  // Finalize before reading rowid/changes and propagate any finalize error:
+  // statements that stop at SQLITE_ROW (such as ... RETURNING) do not commit
+  // or update sqlite3_changes() until the statement is finalized.
+  int frv = sqlite3_finalize(stmt);
+  if (rv == SQLITE_OK || rv == SQLITE_ROW || rv == SQLITE_DONE) {
+    if (frv != SQLITE_OK) {
+      rv = frv;
+    } else {
+      *rowid = (long long) sqlite3_last_insert_rowid(db);
+      *changes = (long long) sqlite3_changes(db);
+    }
+  }
   *pzTail = tail;
   return rv;
 }
-
-#ifdef SQLITE_ENABLE_UNLOCK_NOTIFY
-
-static int
-_sqlite3_step_internal(sqlite3_stmt *stmt)
-{
-  return _sqlite3_step_blocking(stmt);
-}
-
-static int
-_sqlite3_step_row_internal(sqlite3_stmt* stmt, long long* rowid, long long* changes)
-{
-  return _sqlite3_step_row_blocking(stmt, rowid, changes);
-}
-
-static int
-_sqlite3_prepare_v2_internal(sqlite3 *db, const char *zSql, int nBytes, sqlite3_stmt **ppStmt, const char **pzTail)
-{
-  return _sqlite3_prepare_v2_blocking(db, zSql, nBytes, ppStmt, pzTail);
-}
-
-#else
-static int
-_sqlite3_step_internal(sqlite3_stmt *stmt)
-{
-  return sqlite3_step(stmt);
-}
-
-static int
-_sqlite3_step_row_internal(sqlite3_stmt* stmt, long long* rowid, long long* changes)
-{
-  int rv = sqlite3_step(stmt);
-  sqlite3* db = sqlite3_db_handle(stmt);
-  *rowid = (long long) sqlite3_last_insert_rowid(db);
-  *changes = (long long) sqlite3_changes(db);
-  return rv;
-}
-
-static int
-_sqlite3_prepare_v2_internal(sqlite3 *db, const char *zSql, int nBytes, sqlite3_stmt **ppStmt, const char **pzTail)
-{
-  return sqlite3_prepare_v2(db, zSql, nBytes, ppStmt, pzTail);
-}
-#endif
 
 // Step and fetch the current row in one CGO crossing. Column pointers
 // remain valid until the next step/reset and are copied by readStepResult.
@@ -1332,7 +1334,10 @@ func (c *SQLiteConn) query(ctx context.Context, query string, args []driver.Name
 			return rows, nil
 		}
 		sqlOffset += ss.tailOffset
-		rows.Close()
+		if err := rows.Close(); err != nil {
+			ss.Close()
+			return nil, err
+		}
 		ss.Close()
 		query = tail
 	}
@@ -2905,13 +2910,6 @@ func (s *SQLiteStmt) execSync(args []driver.NamedValue) (driver.Result, error) {
 		err := s.c.lastError()
 		C._sqlite3_reset_clear(s.s)
 		return nil, err
-	}
-
-	// Reset on the success path so an autocommit/implicit transaction is
-	// committed promptly. Without this, the statement stays active until the
-	// next bind/reset/finalize, delaying the commit (see #912).
-	if rv = C.sqlite3_reset(s.s); rv != C.SQLITE_OK {
-		return nil, s.c.lastError()
 	}
 
 	return &SQLiteResult{id: int64(rowid), changes: int64(changes)}, nil
