@@ -23,6 +23,7 @@ package sqlite3
 #cgo CFLAGS: -Wno-deprecated-declarations
 #cgo openbsd CFLAGS: -I/usr/local/include
 #cgo openbsd LDFLAGS: -L/usr/local/lib
+#cgo freebsd LDFLAGS: -lm
 #ifndef USE_LIBSQLITE3
 #include "sqlite3-binding.h"
 #else
