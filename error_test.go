@@ -10,6 +10,7 @@ package sqlite3
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"io/ioutil"
 	"os"
@@ -97,6 +98,109 @@ func TestErrorSQLOffset(t *testing.T) {
 	}
 	if got := (Error{}).SQLOffset(); got != -1 {
 		t.Errorf("zero Error offset = %d, want -1", got)
+	}
+}
+
+// TestErrorNotRecordedOnConn covers SQLite calls that return an error code
+// without recording it on the connection. The returned code must be reported,
+// whatever an earlier statement left on the connection.
+func TestErrorNotRecordedOnConn(t *testing.T) {
+	conn, err := (&SQLiteDriver{}).Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	c := conn.(*SQLiteConn)
+	if _, err := c.Exec("CREATE TABLE foo (id INTEGER PRIMARY KEY); INSERT INTO foo VALUES (1)", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	const unknownOp = 9999
+	longName := strings.Repeat("f", 256) // SQLite accepts at most 255 bytes.
+	for _, earlier := range []struct {
+		name  string
+		query string
+		fails bool
+	}{
+		{"no earlier error", "SELECT 1", false},
+		{"earlier constraint error", "INSERT INTO foo VALUES (1)", true},
+		{"earlier SQL error", "SELECT * FROM missing", true},
+	} {
+		for _, tc := range []struct {
+			name string
+			want ErrNo
+			call func() error
+		}{
+			{"SetFileControlInt unknown database", ErrError, func() error {
+				return c.SetFileControlInt("missing", SQLITE_FCNTL_CHUNK_SIZE, 4096)
+			}},
+			{"SetFileControlInt unknown opcode", ErrNotFound, func() error {
+				return c.SetFileControlInt("", unknownOp, 0)
+			}},
+			{"SetFileControlInt64 unknown database", ErrError, func() error {
+				return c.SetFileControlInt64("missing", SQLITE_FCNTL_SIZE_LIMIT, 4096)
+			}},
+			{"SetFileControlInt64 unknown opcode", ErrNotFound, func() error {
+				return c.SetFileControlInt64("", unknownOp, 0)
+			}},
+			{"RegisterFunc name too long", ErrMisuse, func() error {
+				return c.RegisterFunc(longName, func() int64 { return 1 }, true)
+			}},
+			{"RegisterAggregator name too long", ErrMisuse, func() error {
+				return c.RegisterAggregator(longName, func() *sumAggregator { return new(sumAggregator) }, true)
+			}},
+		} {
+			t.Run(earlier.name+"/"+tc.name, func(t *testing.T) {
+				if _, err := c.Exec(earlier.query, nil); (err != nil) != earlier.fails {
+					t.Fatalf("%s: unexpected result: %v", earlier.query, err)
+				}
+				err := tc.call()
+				if !errors.Is(err, tc.want) || err.Error() != tc.want.Error() {
+					t.Errorf("got error %v, want %v", err, tc.want)
+				}
+			})
+		}
+	}
+}
+
+// TestErrorAfterConnClose uses statements that outlive their connection. The
+// connection can no longer describe an error then, but the code returned by
+// SQLite is still known.
+func TestErrorAfterConnClose(t *testing.T) {
+	conn, err := (&SQLiteDriver{}).Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	c := conn.(*SQLiteConn)
+	if _, err := c.Exec("CREATE TABLE foo (id INTEGER PRIMARY KEY); INSERT INTO foo VALUES (1)", nil); err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := c.Prepare("INSERT INTO foo VALUES (?)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The second row fails with an integer overflow.
+	rows, err := c.Query("SELECT 1 UNION ALL SELECT abs(-9223372036854775808)", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := make([]driver.Value, 1)
+	if err := rows.Next(dest); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := stmt.Exec([]driver.Value{int64(1)}); !errors.Is(err, ErrConstraint) {
+		t.Errorf("Exec: got error %v, want %v", err, ErrConstraint)
+	}
+	if err := rows.Next(dest); !errors.Is(err, ErrError) {
+		t.Errorf("Next: got error %v, want %v", err, ErrError)
+	}
+	if _, err := c.Prepare("SELECT 1"); !errors.Is(err, ErrMisuse) {
+		t.Errorf("Prepare: got error %v, want %v", err, ErrMisuse)
 	}
 }
 

@@ -848,7 +848,7 @@ func (c *SQLiteConn) RegisterCollation(name string, cmp func(string, string) int
 	defer C.free(unsafe.Pointer(cname))
 	rv := C.sqlite3_create_collation(c.db, cname, C.SQLITE_UTF8, handle, (*[0]byte)(unsafe.Pointer(C.compareTrampoline)))
 	if rv != C.SQLITE_OK {
-		return c.lastError()
+		return c.lastError(rv)
 	}
 	return nil
 }
@@ -1017,7 +1017,7 @@ func (c *SQLiteConn) RegisterFunc(name string, impl any, pure bool) error {
 	}
 	rv := sqlite3CreateFunction(c.db, cname, C.int(numArgs), C.int(opts), newHandle(c, &fi), C.callbackTrampoline, nil, nil)
 	if rv != C.SQLITE_OK {
-		return c.lastError()
+		return c.lastError(rv)
 	}
 	return nil
 }
@@ -1149,7 +1149,7 @@ func (c *SQLiteConn) RegisterAggregator(name string, impl any, pure bool) error 
 	}
 	rv := sqlite3CreateFunction(c.db, cname, C.int(stepNArgs), C.int(opts), newHandle(c, &ai), nil, C.stepTrampoline, C.doneTrampoline)
 	if rv != C.SQLITE_OK {
-		return c.lastError()
+		return c.lastError(rv)
 	}
 	return nil
 }
@@ -1168,17 +1168,33 @@ func (c *SQLiteConn) AutoCommit() bool {
 	return int(C.sqlite3_get_autocommit(c.db)) != 0
 }
 
-func (c *SQLiteConn) lastError() error {
-	return lastError(c.db)
+// codeError returns the error for rv without consulting the connection. Use it
+// for SQLite calls that never record their result on the connection.
+func codeError(rv C.int) error {
+	return Error{
+		Code:         ErrNo(rv & ErrNoMask),
+		ExtendedCode: ErrNoExtended(rv),
+	}
 }
 
+func (c *SQLiteConn) lastError(rv C.int) error {
+	return lastError(c.db, rv)
+}
+
+// lastError returns the error for rv, the code returned by the SQLite call that
+// failed. Not every failure is recorded on the connection, so the details are
+// only taken from db when it holds the same code.
+//
 // Note: may be called with db == nil
-func lastError(db *C.sqlite3) error {
-	rv := C.sqlite3_errcode(db) // returns SQLITE_NOMEM if db == nil
+func lastError(db *C.sqlite3, rv C.int) error {
 	if rv == C.SQLITE_OK {
 		return nil
 	}
-	extrv := C.sqlite3_extended_errcode(db)    // returns SQLITE_NOMEM if db == nil
+	extrv := C.sqlite3_extended_errcode(db) // returns SQLITE_NOMEM if db == nil
+	if extrv&ErrNoMask != rv&ErrNoMask {
+		return codeError(rv)
+	}
+	rv &= ErrNoMask
 	errStr := C.GoString(C.sqlite3_errmsg(db)) // returns "out of memory" if db == nil
 
 	// https://www.sqlite.org/c3ref/system_errno.html
@@ -1197,8 +1213,8 @@ func lastError(db *C.sqlite3) error {
 	}
 }
 
-func (c *SQLiteConn) lastPrepareError() error {
-	err := c.lastError()
+func (c *SQLiteConn) lastPrepareError(rv C.int) error {
+	err := c.lastError(rv)
 	if e, ok := err.(Error); ok {
 		e.sqlOffsetPlusOne = int(C._sqlite3_error_offset(c.db)) + 1
 		return e
@@ -1276,9 +1292,9 @@ func (c *SQLiteConn) execNoArgs(query string) (driver.Result, error) {
 		if rv != C.SQLITE_ROW && rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
 			// The C helper only clears the tail on a prepare error.
 			if prepareFailed {
-				return nil, offsetSQLError(c.lastPrepareError(), sqlOffset)
+				return nil, offsetSQLError(c.lastPrepareError(rv), sqlOffset)
 			}
-			return nil, c.lastError()
+			return nil, c.lastError(rv)
 		}
 		sqlOffset += consumed
 		query = next
@@ -1868,7 +1884,7 @@ func (d *SQLiteDriver) Open(dsn string) (driver.Conn, error) {
 	if rv != 0 {
 		// Save off the error _before_ closing the database.
 		// This is safe even if db is nil.
-		err := lastError(db)
+		err := lastError(db, rv)
 		if db != nil {
 			C.sqlite3_close_v2(db)
 		}
@@ -1909,7 +1925,7 @@ func (d *SQLiteDriver) Open(dsn string) (driver.Conn, error) {
 		rv := C.sqlite3_exec(db, cs, nil, nil, nil)
 		C.free(unsafe.Pointer(cs))
 		if rv != C.SQLITE_OK {
-			return lastError(db)
+			return lastError(db, rv)
 		}
 		return nil
 	}
@@ -2202,7 +2218,7 @@ func (c *SQLiteConn) Close() error {
 	rv := C.sqlite3_close_v2(c.db)
 	if rv != C.SQLITE_OK {
 		c.closing.Store(false)
-		return lastError(c.db)
+		return lastError(c.db, rv)
 	}
 	deleteHandles(c)
 	// Lock order is c.mu -> authorizerMu; RegisterAuthorizer never takes c.mu.
@@ -2317,7 +2333,7 @@ func (c *SQLiteConn) prepare(ctx context.Context, query string) (driver.Stmt, er
 	var tail *C.char
 	rv := C._sqlite3_prepare_v2_internal(c.db, pquery, C.int(len(query)), &s, &tail)
 	if rv != C.SQLITE_OK {
-		return nil, c.lastPrepareError()
+		return nil, c.lastPrepareError(rv)
 	}
 	t, offset := sqlTail(pquery, tail)
 	ss := &SQLiteStmt{c: c, s: s, t: t, tailOffset: offset}
@@ -2428,9 +2444,6 @@ func (c *SQLiteConn) SetLimit(id int, newVal int) int {
 // The op is one of the opcodes prefixed by "SQLITE_FCNTL_". The arg argument
 // and return code are both opcode-specific. Please see the SQLite documentation.
 //
-// This method is not thread-safe as the returned error code can be changed by
-// another call if invoked concurrently.
-//
 // Use SetFileControlInt64 instead if the argument for the opcode is documented
 // as a pointer to a sqlite3_int64.
 //
@@ -2449,7 +2462,7 @@ func (c *SQLiteConn) SetFileControlInt(dbName string, op int, arg int) error {
 	cArg := C.int(arg)
 	rv := C.sqlite3_file_control(c.db, cDBName, C.int(op), unsafe.Pointer(&cArg))
 	if rv != C.SQLITE_OK {
-		return c.lastError()
+		return codeError(rv)
 	}
 	return nil
 }
@@ -2458,9 +2471,6 @@ func (c *SQLiteConn) SetFileControlInt(dbName string, op int, arg int) error {
 // dbName is the name of the database. It will default to "main" if left blank.
 // The op is one of the opcodes prefixed by "SQLITE_FCNTL_". The arg argument
 // and return code are both opcode-specific. Please see the SQLite documentation.
-//
-// This method is not thread-safe as the returned error code can be changed by
-// another call if invoked concurrently.
 //
 // Only use this method if the argument for the opcode is documented as a pointer
 // to a sqlite3_int64.
@@ -2480,7 +2490,7 @@ func (c *SQLiteConn) SetFileControlInt64(dbName string, op int, arg int64) error
 	cArg := C.sqlite3_int64(arg)
 	rv := C.sqlite3_file_control(c.db, cDBName, C.int(op), unsafe.Pointer(&cArg))
 	if rv != C.SQLITE_OK {
-		return c.lastError()
+		return codeError(rv)
 	}
 	return nil
 }
@@ -2524,7 +2534,7 @@ func (s *SQLiteStmt) Close() error {
 		if rv != C.SQLITE_ROW && rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
 			// sqlite3_finalize after a failed reset returns SQLITE_OK,
 			// so report the reset's error instead.
-			resetErr = conn.lastError()
+			resetErr = conn.lastError(rv)
 		} else if conn.putCachedStmt(s) {
 			return nil
 		}
@@ -2537,7 +2547,7 @@ func (s *SQLiteStmt) Close() error {
 		return resetErr
 	}
 	if rv != C.SQLITE_OK {
-		return conn.lastError()
+		return conn.lastError(rv)
 	}
 	return nil
 }
@@ -2646,20 +2656,19 @@ func stmtArgs(args []driver.NamedValue, start, na int) []driver.NamedValue {
 }
 
 // bindError converts a non-OK return code from bindValue into an error.
-// The synthetic SQLITE_MISUSE returned for unsupported Go types is never
-// recorded in the database handle, so lastError may report no error; fall
-// back to an explicit message instead of silently ignoring the failure.
-func (s *SQLiteStmt) bindError(v driver.Value) error {
-	if err := s.c.lastError(); err != nil {
-		return err
+// SQLITE_MISUSE is the synthetic code for unsupported Go types: SQLite only
+// returns it for a statement that has not been reset, and bind resets it first.
+func (s *SQLiteStmt) bindError(rv C.int, v driver.Value) error {
+	if rv == C.SQLITE_MISUSE {
+		return fmt.Errorf("sqlite3: unsupported bind type %T", v)
 	}
-	return fmt.Errorf("sqlite3: unsupported bind type %T", v)
+	return s.c.lastError(rv)
 }
 
 func (s *SQLiteStmt) bind(args []driver.NamedValue) error {
 	rv := C._sqlite3_reset_clear(s.s)
 	if rv != C.SQLITE_ROW && rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
-		return s.c.lastError()
+		return s.c.lastError(rv)
 	}
 
 	hasNamed := false
@@ -2675,7 +2684,7 @@ func (s *SQLiteStmt) bind(args []driver.NamedValue) error {
 			n := C.int(arg.Ordinal)
 			rv = bindValue(s.s, n, arg.Value)
 			if rv != C.SQLITE_OK {
-				return s.bindError(arg.Value)
+				return s.bindError(rv, arg.Value)
 			}
 		}
 		return nil
@@ -2685,7 +2694,7 @@ func (s *SQLiteStmt) bind(args []driver.NamedValue) error {
 		if arg.Name == "" {
 			rv = bindValue(s.s, C.int(arg.Ordinal), arg.Value)
 			if rv != C.SQLITE_OK {
-				return s.bindError(arg.Value)
+				return s.bindError(rv, arg.Value)
 			}
 			continue
 		}
@@ -2696,7 +2705,7 @@ func (s *SQLiteStmt) bind(args []driver.NamedValue) error {
 			}
 			rv = bindValue(s.s, C.int(idx), arg.Value)
 			if rv != C.SQLITE_OK {
-				return s.bindError(arg.Value)
+				return s.bindError(rv, arg.Value)
 			}
 		}
 	}
@@ -2907,7 +2916,7 @@ func (s *SQLiteStmt) execSync(args []driver.NamedValue) (driver.Result, error) {
 	rv := C._sqlite3_step_row_internal(s.s, &rowid, &changes)
 	s.c.raiseCallbackPanic()
 	if rv != C.SQLITE_ROW && rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
-		err := s.c.lastError()
+		err := s.c.lastError(rv)
 		C._sqlite3_reset_clear(s.s)
 		return nil, err
 	}
@@ -2946,7 +2955,7 @@ func (rc *SQLiteRows) Close() error {
 	rv := C.sqlite3_reset(s.s)
 	if rv != C.SQLITE_OK {
 		s.mu.Unlock()
-		return s.c.lastError()
+		return s.c.lastError(rv)
 	}
 	s.mu.Unlock()
 	return nil
@@ -3194,7 +3203,7 @@ func (rc *SQLiteRows) bindAndFirstStepLocked(args []driver.NamedValue) (C.int, e
 	}
 	if rv != C.SQLITE_ROW && rv != C.SQLITE_DONE {
 		rc.stopWatchingCancellation()
-		err := s.c.lastError()
+		err := s.c.lastError(rv)
 		C._sqlite3_reset_clear(s.s)
 		return 0, err
 	}
@@ -3239,7 +3248,7 @@ func (rc *SQLiteRows) readStepResult(dest []driver.Value, rv C.int, filled bool)
 	if rv != C.SQLITE_ROW {
 		rv = C.sqlite3_reset(rc.s.s)
 		if rv != C.SQLITE_OK {
-			return rc.s.c.lastError()
+			return rc.s.c.lastError(rv)
 		}
 		return nil
 	}
