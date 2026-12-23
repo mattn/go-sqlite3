@@ -36,7 +36,8 @@ func (destConn *SQLiteConn) Backup(dest string, srcConn *SQLiteConn, src string)
 		runtime.SetFinalizer(bb, (*SQLiteBackup).Finish)
 		return bb, nil
 	}
-	return nil, destConn.lastError()
+	// sqlite3_backup_init returns no code, but records it on the destination.
+	return nil, destConn.lastError(C.sqlite3_errcode(destConn.db))
 }
 
 // Step to backs up for one step. Calls the underlying `sqlite3_backup_step`

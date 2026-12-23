@@ -1366,6 +1366,22 @@ func TestBindErrorPaths(t *testing.T) {
 		t.Errorf("out-of-range bind: got %v, want SQLITE_RANGE error", err)
 	}
 	stmt.Close()
+
+	// The error of an earlier statement must not hide the unsupported type.
+	stmt, err = c.Prepare("INSERT INTO t VALUES (:x)")
+	if err != nil {
+		t.Fatal("Failed to prepare:", err)
+	}
+	defer stmt.Close()
+	for _, name := range []string{"", "x"} {
+		if _, err := c.Exec("SELECT * FROM missing", nil); err == nil {
+			t.Fatal("Expected an error from a missing table")
+		}
+		err = stmt.(*SQLiteStmt).bind([]driver.NamedValue{{Name: name, Ordinal: 1, Value: int32(1)}})
+		if err == nil || !strings.Contains(err.Error(), "unsupported bind type int32") {
+			t.Errorf("bind of unsupported type to %q after another error: got %v, want unsupported bind type error", name, err)
+		}
+	}
 }
 
 func TestFunctionRegistration(t *testing.T) {
@@ -2150,6 +2166,30 @@ func TestSetFileControlInt64(t *testing.T) {
 			t.Fatal("Failed to ping", err)
 		}
 		db.Close()
+	})
+
+	t.Run("extended error code", func(t *testing.T) {
+		tempFilename := TempFilename(t)
+		defer os.Remove(tempFilename)
+		if err := os.WriteFile(tempFilename, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		conn, err := (&SQLiteDriver{}).Open("file:" + tempFilename + "?mode=ro")
+		if err != nil {
+			t.Fatal("Failed to open database:", err)
+		}
+		defer conn.Close()
+		c := conn.(*SQLiteConn)
+		if err := c.SetFileControlInt("", SQLITE_FCNTL_CHUNK_SIZE, 4096); err != nil {
+			t.Fatal("Failed to set chunk size:", err)
+		}
+
+		// The size hint makes SQLite grow the file, which is read-only.
+		err = c.SetFileControlInt64("", SQLITE_FCNTL_SIZE_HINT, 8192)
+		var serr Error
+		if !errors.As(err, &serr) || serr.Code != ErrIoErr || serr.ExtendedCode == ErrNoExtended(ErrIoErr) {
+			t.Errorf("got error %#v, want an extended I/O error", err)
+		}
 	})
 }
 
