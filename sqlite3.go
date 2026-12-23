@@ -48,6 +48,10 @@ package sqlite3
 # define SQLITE_DETERMINISTIC 0
 #endif
 
+#ifndef SQLITE_DIRECTONLY
+# define SQLITE_DIRECTONLY 0x000080000
+#endif
+
 #if defined(HAVE_PREAD64) && defined(HAVE_PWRITE64)
 # undef USE_PREAD
 # undef USE_PWRITE
@@ -479,6 +483,10 @@ func Version() (libVersion string, libVersionNumber int, sourceID string) {
 }
 
 const (
+	// used by RegisterFuncWithFlags and RegisterAggregatorWithFlags
+	SQLITE_DETERMINISTIC = C.SQLITE_DETERMINISTIC
+	SQLITE_DIRECTONLY    = C.SQLITE_DIRECTONLY
+
 	// used by authorizer and pre_update_hook
 	SQLITE_DELETE = C.SQLITE_DELETE
 	SQLITE_INSERT = C.SQLITE_INSERT
@@ -959,6 +967,46 @@ func (c *SQLiteConn) RegisterAuthorizer(callback func(int, string, string, strin
 //
 // See _example/go_custom_funcs for a detailed example.
 func (c *SQLiteConn) RegisterFunc(name string, impl any, pure bool) error {
+	return c.registerFunc(name, impl, pureFlags(pure))
+}
+
+// RegisterFuncWithFlags is like RegisterFunc, but takes SQLite function flags
+// in place of pure. flags is 0 or an OR of:
+//
+// SQLITE_DETERMINISTIC, which has the same effect as pure.
+//
+// SQLITE_DIRECTONLY, which makes SQLite refuse a call from the schema of a
+// database file, such as a view or a trigger. It is recommended for a function
+// that has side effects or can leak private data. It needs SQLite 3.30.0 or
+// later: with an older library the function is not registered, and an error is
+// returned.
+//
+// Any other flag is an error.
+func (c *SQLiteConn) RegisterFuncWithFlags(name string, impl any, flags int) error {
+	if err := checkFunctionFlags(flags); err != nil {
+		return err
+	}
+	return c.registerFunc(name, impl, flags)
+}
+
+func pureFlags(pure bool) int {
+	if pure {
+		return SQLITE_DETERMINISTIC
+	}
+	return 0
+}
+
+func checkFunctionFlags(flags int) error {
+	if flags&^(SQLITE_DETERMINISTIC|SQLITE_DIRECTONLY) != 0 {
+		return fmt.Errorf("sqlite3: unknown function flags %#x", flags)
+	}
+	if flags&SQLITE_DIRECTONLY != 0 && C.sqlite3_libversion_number() < 3030000 {
+		return errors.New("sqlite3: SQLITE_DIRECTONLY requires SQLite 3.30.0 or later")
+	}
+	return nil
+}
+
+func (c *SQLiteConn) registerFunc(name string, impl any, flags int) error {
 	if !c.dbConnOpen() {
 		return errConnClosed
 	}
@@ -1011,10 +1059,7 @@ func (c *SQLiteConn) RegisterFunc(name string, impl any, pure bool) error {
 
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))
-	opts := C.SQLITE_UTF8
-	if pure {
-		opts |= C.SQLITE_DETERMINISTIC
-	}
+	opts := C.SQLITE_UTF8 | flags
 	rv := sqlite3CreateFunction(c.db, cname, C.int(numArgs), C.int(opts), newHandle(c, &fi), C.callbackTrampoline, nil, nil)
 	if rv != C.SQLITE_OK {
 		return c.lastError()
@@ -1044,6 +1089,19 @@ func sqlite3CreateFunction(db *C.sqlite3, zFunctionName *C.char, nArg C.int, eTe
 //
 // See _example/go_custom_funcs for a detailed example.
 func (c *SQLiteConn) RegisterAggregator(name string, impl any, pure bool) error {
+	return c.registerAggregator(name, impl, pureFlags(pure))
+}
+
+// RegisterAggregatorWithFlags is like RegisterAggregator, but takes SQLite
+// function flags in place of pure. See RegisterFuncWithFlags for the flags.
+func (c *SQLiteConn) RegisterAggregatorWithFlags(name string, impl any, flags int) error {
+	if err := checkFunctionFlags(flags); err != nil {
+		return err
+	}
+	return c.registerAggregator(name, impl, flags)
+}
+
+func (c *SQLiteConn) registerAggregator(name string, impl any, flags int) error {
 	if !c.dbConnOpen() {
 		return errConnClosed
 	}
@@ -1143,10 +1201,7 @@ func (c *SQLiteConn) RegisterAggregator(name string, impl any, pure bool) error 
 
 	cname := C.CString(name)
 	defer C.free(unsafe.Pointer(cname))
-	opts := C.SQLITE_UTF8
-	if pure {
-		opts |= C.SQLITE_DETERMINISTIC
-	}
+	opts := C.SQLITE_UTF8 | flags
 	rv := sqlite3CreateFunction(c.db, cname, C.int(stepNArgs), C.int(opts), newHandle(c, &ai), nil, C.stepTrampoline, C.doneTrampoline)
 	if rv != C.SQLITE_OK {
 		return c.lastError()
