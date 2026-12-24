@@ -2882,9 +2882,7 @@ func (s *SQLiteStmt) exec(ctx context.Context, args []driver.NamedValue) (driver
 		select {
 		case <-sema: // no need to interrupt, operation completed in db
 		default:
-			// this is still racy and can be no-op if executed between sqlite3_* calls in execSync.
-			C.sqlite3_interrupt(s.c.db)
-			<-sema // wait for goroutine completed
+			s.c.interruptUntil(sema)
 			if isInterruptErr(err) {
 				r = nil
 				err = ctx.Err()
@@ -2957,6 +2955,20 @@ func (rc *SQLiteRows) Close() error {
 // interrupt flag when a statement starts and no other statement is active, so an
 // interrupt that arrives just before that is lost.
 const interruptRetryInterval = 10 * time.Millisecond
+
+// interruptUntil interrupts the running statement until done is closed.
+func (c *SQLiteConn) interruptUntil(done <-chan struct{}) {
+	ticker := time.NewTicker(interruptRetryInterval)
+	defer ticker.Stop()
+	for {
+		C.sqlite3_interrupt(c.db)
+		select {
+		case <-done:
+			return
+		case <-ticker.C:
+		}
+	}
+}
 
 // interruptActiveRows interrupts rows until its current step returns. It does
 // nothing if rows is not stepping.

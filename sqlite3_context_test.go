@@ -226,6 +226,36 @@ func testCancelAfterCheck(t *testing.T, dsn string, laterRow bool, check int) bo
 	}
 }
 
+func TestExecContextCancelBeforeStep(t *testing.T) {
+	conn := openContextTestConn(t)
+	_, stopQuery := registerContextTestQuery(t, conn)
+	stmt, err := conn.Prepare(contextTestControlledQuery)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	defer stmt.Close()
+
+	// With the context already canceled, the interrupt is usually sent before
+	// the statement starts, where SQLite discards it.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	execDone := make(chan error, 1)
+	go func() {
+		_, err := stmt.(driver.StmtExecContext).ExecContext(ctx, contextTestQueryArgs(contextTestMaxRows))
+		execDone <- err
+	}()
+
+	select {
+	case err := <-execDone:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("ExecContext error = %v, want context.Canceled", err)
+		}
+	case <-time.After(contextTestTimeout):
+		_ = stopContextTestQuery(t, stopQuery, execDone)
+		t.Fatal("ExecContext did not return after cancellation")
+	}
+}
+
 func TestRowsContextCancelBetweenRows(t *testing.T) {
 	conn := openContextTestConn(t)
 	ctx, cancel := context.WithCancel(context.Background())
