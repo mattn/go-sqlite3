@@ -79,6 +79,153 @@ func TestRowsContextCancelDuringStep(t *testing.T) {
 	}
 }
 
+// cancelAfterCheckContext cancels itself immediately after the nth call to Err
+// since it was armed, with that call still reporting that it is not canceled.
+// This reproduces a cancellation that lands just after the driver's check.
+type cancelAfterCheckContext struct {
+	context.Context
+	cancel context.CancelFunc
+
+	mu       sync.Mutex
+	checks   int
+	callback func()
+}
+
+func newCancelAfterCheckContext() *cancelAfterCheckContext {
+	ctx, cancel := context.WithCancel(context.Background())
+	return &cancelAfterCheckContext{Context: ctx, cancel: cancel}
+}
+
+func (c *cancelAfterCheckContext) arm(checks int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.checks = checks
+}
+
+// Value hides the wrapped context, which context.AfterFunc would otherwise find
+// and use directly instead of calling AfterFunc.
+func (c *cancelAfterCheckContext) Value(any) any { return nil }
+
+// AfterFunc is used by context.AfterFunc in place of its own implementation.
+func (c *cancelAfterCheckContext) AfterFunc(f func()) func() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.callback = f
+	return func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		stopped := c.callback != nil
+		c.callback = nil
+		return stopped
+	}
+}
+
+func (c *cancelAfterCheckContext) Err() error {
+	c.mu.Lock()
+	err := c.Context.Err()
+	if err != nil || c.checks == 0 {
+		c.mu.Unlock()
+		return err
+	}
+	c.checks--
+	if c.checks > 0 {
+		c.mu.Unlock()
+		return nil
+	}
+	c.cancel()
+	callback := c.callback
+	c.callback = nil
+	c.mu.Unlock()
+
+	if callback != nil {
+		// This starts the function passed to context.AfterFunc in a goroutine.
+		// Give it time to run before the driver continues. If it is late, the
+		// cancellation is not lost, so the test cannot fail spuriously.
+		callback()
+		time.Sleep(50 * time.Millisecond)
+	}
+	return nil
+}
+
+func TestRowsContextCancelBeforeStep(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		dsn      string
+		laterRow bool
+	}{
+		{name: "first row", dsn: ":memory:"},
+		{name: "later row", dsn: ":memory:", laterRow: true},
+		{name: "cached statement", dsn: "file::memory:?_stmt_cache_size=1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// Cancel after each check that precedes the step, in turn.
+			for check := 1; ; check++ {
+				if !testCancelAfterCheck(t, tt.dsn, tt.laterRow, check) {
+					if check == 1 {
+						t.Fatal("context was not checked before the step")
+					}
+					return
+				}
+			}
+		})
+	}
+}
+
+// testCancelAfterCheck reports whether the context was canceled before the step
+// began, which is false if there are fewer than check checks before it.
+func testCancelAfterCheck(t *testing.T, dsn string, laterRow bool, check int) bool {
+	t.Helper()
+	conn := openContextTestConnDSN(t, dsn)
+	started, stopQuery := registerContextTestQuery(t, conn)
+	query := contextTestControlledQuery
+	if laterRow {
+		query = "SELECT 1 UNION ALL SELECT (" + query + ")"
+	}
+
+	ctx := newCancelAfterCheckContext()
+	defer ctx.cancel()
+	nextDone := make(chan error, 1)
+	go func() {
+		if !laterRow {
+			ctx.arm(check)
+		}
+		rows, err := conn.QueryContext(ctx, query, contextTestQueryArgs(contextTestMaxRows))
+		if err != nil {
+			nextDone <- err
+			return
+		}
+		defer rows.Close()
+		if laterRow {
+			if err := rows.Next(make([]driver.Value, 1)); err != nil {
+				nextDone <- err
+				return
+			}
+			ctx.arm(check)
+		}
+		nextDone <- rows.Next(make([]driver.Value, 1))
+	}()
+
+	timeout := time.After(contextTestTimeout)
+	for {
+		select {
+		case err := <-nextDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("error = %v, want context.Canceled", err)
+			}
+			return true
+		case <-started:
+			if ctx.Context.Err() == nil {
+				_ = stopContextTestQuery(t, stopQuery, nextDone)
+				return false
+			}
+			started = nil
+		case <-timeout:
+			_ = stopContextTestQuery(t, stopQuery, nextDone)
+			t.Fatalf("query kept running after cancellation following check %d", check)
+		}
+	}
+}
+
 func TestRowsContextCancelBetweenRows(t *testing.T) {
 	conn := openContextTestConn(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -491,7 +638,12 @@ func BenchmarkRowsContext(b *testing.B) {
 
 func openContextTestConn(tb testing.TB) *SQLiteConn {
 	tb.Helper()
-	rawConn, err := (&SQLiteDriver{}).Open(":memory:")
+	return openContextTestConnDSN(tb, ":memory:")
+}
+
+func openContextTestConnDSN(tb testing.TB, dsn string) *SQLiteConn {
+	tb.Helper()
+	rawConn, err := (&SQLiteDriver{}).Open(dsn)
 	if err != nil {
 		tb.Fatalf("open SQLite connection: %v", err)
 	}
