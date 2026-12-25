@@ -3020,19 +3020,19 @@ func (rc *SQLiteRows) stopWatchingCancellation() {
 }
 
 // startStepping marks rc as active, or returns the context's error if it is
-// already canceled. The context must be checked after activeRows is set: a
-// cancellation before that point is seen here, and a later one finds rc active
-// and interrupts it.
+// already canceled. Both happen under conn.mu, which interruptActiveRows also
+// takes, so a cancellation is either seen here or finds rc active. Rows that are
+// not going to step are never marked active, because interrupting them would
+// interrupt other statements on the connection.
 func (rc *SQLiteRows) startStepping() error {
 	conn := rc.s.c
 	conn.mu.Lock()
-	conn.activeRows = rc
-	conn.mu.Unlock()
-	if err := rc.ctx.Err(); err != nil {
-		rc.finishStepping()
-		return err
+	err := rc.ctx.Err()
+	if err == nil {
+		conn.activeRows = rc
 	}
-	return nil
+	conn.mu.Unlock()
+	return err
 }
 
 func (rc *SQLiteRows) finishStepping() {

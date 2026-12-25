@@ -79,12 +79,15 @@ func TestRowsContextCancelDuringStep(t *testing.T) {
 	}
 }
 
-// cancelAfterCheckContext cancels itself immediately after the nth call to Err
-// since it was armed, with that call still reporting that it is not canceled.
-// This reproduces a cancellation that lands just after the driver's check.
+// cancelAfterCheckContext cancels itself during the nth call to Err since it was
+// armed. That call still reports that the context is not canceled, unless
+// reportCanceled is set. This reproduces a cancellation that lands just after,
+// or just before, the driver's check.
 type cancelAfterCheckContext struct {
 	context.Context
 	cancel context.CancelFunc
+
+	reportCanceled bool
 
 	mu       sync.Mutex
 	checks   int
@@ -143,6 +146,9 @@ func (c *cancelAfterCheckContext) Err() error {
 		// cancellation is not lost, so the test cannot fail spuriously.
 		callback()
 		time.Sleep(50 * time.Millisecond)
+	}
+	if c.reportCanceled {
+		return c.Context.Err()
 	}
 	return nil
 }
@@ -223,6 +229,83 @@ func testCancelAfterCheck(t *testing.T, dsn string, laterRow bool, check int) bo
 			_ = stopContextTestQuery(t, stopQuery, nextDone)
 			t.Fatalf("query kept running after cancellation following check %d", check)
 		}
+	}
+}
+
+func TestRowsContextCancelBeforeStepIgnoresOtherRows(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		dsn  string
+	}{
+		{name: "uncached statement", dsn: ":memory:"},
+		{name: "cached statement", dsn: "file::memory:?_stmt_cache_size=1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			conn := openContextTestConnDSN(t, tt.dsn)
+			values := make([]driver.Value, 1)
+			otherRows, err := conn.QueryContext(context.Background(), "SELECT 1 UNION ALL SELECT 2", nil)
+			if err != nil {
+				t.Fatalf("query other rows: %v", err)
+			}
+			defer otherRows.Close()
+			if err := otherRows.Next(values); err != nil {
+				t.Fatalf("read other rows: %v", err)
+			}
+
+			// The canceled rows never step, so they must not interrupt anything.
+			ctx := newCancelAfterCheckContext()
+			defer ctx.cancel()
+			ctx.reportCanceled = true
+			ctx.arm(1)
+			rows, err := conn.QueryContext(ctx, "SELECT 3", nil)
+			if err == nil {
+				err = rows.Next(values)
+				defer rows.Close()
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled rows error = %v, want context.Canceled", err)
+			}
+
+			if err := otherRows.Next(values); err != nil {
+				t.Fatalf("other rows were interrupted: %v", err)
+			}
+		})
+	}
+}
+
+func TestRowsInterruptBeforeStepIsRepeated(t *testing.T) {
+	conn := openContextTestConn(t)
+	_, stopQuery := registerContextTestQuery(t, conn)
+	stmt, err := conn.Prepare(contextTestControlledQuery)
+	if err != nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	defer stmt.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	rows := &SQLiteRows{s: stmt.(*SQLiteStmt), ctx: ctx, pendingStep: -1}
+
+	// Interrupt rows that are marked active but have not stepped yet. SQLite
+	// discards this interrupt when the statement starts.
+	conn.mu.Lock()
+	conn.activeRows = rows
+	conn.mu.Unlock()
+	go conn.interruptActiveRows(rows)
+	time.Sleep(50 * time.Millisecond)
+
+	stepDone := make(chan error, 1)
+	go func() {
+		_, err := rows.bindAndFirstStepLocked(contextTestQueryArgs(contextTestMaxRows))
+		stepDone <- err
+	}()
+	select {
+	case err := <-stepDone:
+		if !isInterruptErr(err) {
+			t.Fatalf("step error = %v, want interrupted", err)
+		}
+	case <-time.After(contextTestTimeout):
+		_ = stopContextTestQuery(t, stopQuery, stepDone)
+		t.Fatal("step did not return after an interrupt before it started")
 	}
 }
 
