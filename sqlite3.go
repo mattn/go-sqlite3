@@ -2882,9 +2882,7 @@ func (s *SQLiteStmt) exec(ctx context.Context, args []driver.NamedValue) (driver
 		select {
 		case <-sema: // no need to interrupt, operation completed in db
 		default:
-			// this is still racy and can be no-op if executed between sqlite3_* calls in execSync.
-			C.sqlite3_interrupt(s.c.db)
-			<-sema // wait for goroutine completed
+			s.c.interruptUntil(sema)
 			if isInterruptErr(err) {
 				r = nil
 				err = ctx.Err()
@@ -2952,12 +2950,42 @@ func (rc *SQLiteRows) Close() error {
 	return nil
 }
 
+// interruptRetryInterval is how often sqlite3_interrupt is repeated while a
+// canceled statement is still running. One call is not enough: SQLite clears the
+// interrupt flag when a statement starts and no other statement is active, so an
+// interrupt that arrives just before that is lost.
+const interruptRetryInterval = 10 * time.Millisecond
+
+// interruptUntil interrupts the running statement until done is closed.
+func (c *SQLiteConn) interruptUntil(done <-chan struct{}) {
+	ticker := time.NewTicker(interruptRetryInterval)
+	defer ticker.Stop()
+	for {
+		C.sqlite3_interrupt(c.db)
+		select {
+		case <-done:
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// interruptActiveRows interrupts rows until its current step returns. It does
+// nothing if rows is not stepping.
 func (c *SQLiteConn) interruptActiveRows(rows *SQLiteRows) {
+	for c.tryInterruptActiveRows(rows) {
+		time.Sleep(interruptRetryInterval)
+	}
+}
+
+func (c *SQLiteConn) tryInterruptActiveRows(rows *SQLiteRows) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.activeRows == rows && c.db != nil {
-		C.sqlite3_interrupt(c.db)
+	if c.activeRows != rows || c.db == nil {
+		return false
 	}
+	C.sqlite3_interrupt(c.db)
+	return true
 }
 
 // noteCallbackPanic records a panic recovered in a SQLite callback trampoline.
@@ -2991,11 +3019,20 @@ func (rc *SQLiteRows) stopWatchingCancellation() {
 	rc.stopCancellation = nil
 }
 
-func (rc *SQLiteRows) startStepping() {
+// startStepping marks rc as active, or returns the context's error if it is
+// already canceled. Both happen under conn.mu, which interruptActiveRows also
+// takes, so a cancellation is either seen here or finds rc active. Rows that are
+// not going to step are never marked active, because interrupting them would
+// interrupt other statements on the connection.
+func (rc *SQLiteRows) startStepping() error {
 	conn := rc.s.c
 	conn.mu.Lock()
-	conn.activeRows = rc
+	err := rc.ctx.Err()
+	if err == nil {
+		conn.activeRows = rc
+	}
 	conn.mu.Unlock()
+	return err
 }
 
 func (rc *SQLiteRows) finishStepping() {
@@ -3111,11 +3148,11 @@ func (rc *SQLiteRows) Next(dest []driver.Value) error {
 			conn.interruptActiveRows(rc)
 		})
 	}
-	if err := rc.ctx.Err(); err != nil {
+	rv, err := rc.stepCancellableLocked(len(dest))
+	if err != nil {
 		return err
 	}
-	rv := rc.stepCancellableLocked(len(dest))
-	err := rc.readStepResult(dest, rv, true)
+	err = rc.readStepResult(dest, rv, true)
 	if ctxErr := rc.ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}
@@ -3160,10 +3197,6 @@ func (rc *SQLiteRows) bindAndFirstStepLocked(args []driver.NamedValue) (C.int, e
 			conn.interruptActiveRows(rc)
 		})
 	}
-	if err := rc.ctx.Err(); err != nil {
-		rc.stopWatchingCancellation()
-		return 0, err
-	}
 	result := &s.stepResult
 	result.filled = 0
 	step := func() C.int {
@@ -3180,8 +3213,11 @@ func (rc *SQLiteRows) bindAndFirstStepLocked(args []driver.NamedValue) (C.int, e
 	if rc.ctx.Done() == nil {
 		rv = step()
 	} else {
+		if err := rc.startStepping(); err != nil {
+			rc.stopWatchingCancellation()
+			return 0, err
+		}
 		rv = func() C.int {
-			rc.startStepping()
 			defer rc.finishStepping()
 			return step()
 		}()
@@ -3224,12 +3260,14 @@ func (rc *SQLiteRows) bindAndFirstStepLocked(args []driver.NamedValue) (C.int, e
 	return rv, nil
 }
 
-func (rc *SQLiteRows) stepCancellableLocked(ncol int) C.int {
-	rc.startStepping()
+func (rc *SQLiteRows) stepCancellableLocked(ncol int) (C.int, error) {
+	if err := rc.startStepping(); err != nil {
+		return 0, err
+	}
 	defer rc.finishStepping()
 	rv := C._sqlite3_step_values(rc.s.s, C.int(ncol), rc.colvals)
 	rc.s.c.raiseCallbackPanic()
-	return rv
+	return rv, nil
 }
 
 func (rc *SQLiteRows) readStepResult(dest []driver.Value, rv C.int, filled bool) error {
