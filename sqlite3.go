@@ -3276,7 +3276,7 @@ func (rc *SQLiteRows) readStepResult(dest []driver.Value, rv C.int, filled bool)
 				}
 				dest[i] = t
 			case decltype[i] == "boolean":
-				dest[i] = val > 0
+				dest[i] = val != 0
 			default:
 				dest[i] = val
 			}

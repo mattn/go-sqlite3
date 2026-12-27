@@ -801,6 +801,36 @@ func TestBoolean(t *testing.T) {
 	}
 }
 
+func TestBooleanNonzeroIntegers(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := db.Close(); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	if _, err := db.Exec("CREATE TABLE flags (flag BOOLEAN)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec("INSERT INTO flags VALUES (-1), (0), (2)"); err != nil {
+		t.Fatal(err)
+	}
+
+	const query = "SELECT flag, CASE WHEN flag THEN 1 ELSE 0 END FROM flags WHERE flag = ?"
+	for _, value := range []int{-1, 0, 2} {
+		var got, want bool
+		if err := db.QueryRow(query, value).Scan(&got, &want); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Errorf("BOOLEAN %d scanned as %v, SQLite evaluated it as %v", value, got, want)
+		}
+	}
+}
+
 func TestFloat32(t *testing.T) {
 	tempFilename := TempFilename(t)
 	defer os.Remove(tempFilename)
