@@ -3564,3 +3564,62 @@ func TestMultiStmtQueryReturningCommitError(t *testing.T) {
 		}
 	})
 }
+
+func TestCustomDateLayoutOrder(t *testing.T) {
+	formats := SQLiteTimestampFormats
+	defer func() { SQLiteTimestampFormats = formats }()
+	SQLiteTimestampFormats = append([]string{"2006-02-01"}, formats...)
+
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("CREATE TABLE events (d DATE); INSERT INTO events VALUES ('2024-03-09')"); err != nil {
+		t.Fatal(err)
+	}
+	var got time.Time
+	if err := db.QueryRow("SELECT d FROM events").Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if want := time.Date(2024, 9, 3, 0, 0, 0, 0, time.UTC); !got.Equal(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+}
+
+func BenchmarkScanDateColumn(b *testing.B) {
+	for _, value := range []string{"2024-03-09", "2024-03-09 14:20:00+00:00"} {
+		b.Run(value, func(b *testing.B) {
+			db, err := sql.Open("sqlite3", ":memory:")
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer db.Close()
+			if _, err := db.Exec("CREATE TABLE events (d DATE)"); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := db.Exec("WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n<100) INSERT INTO events SELECT ? FROM seq", value); err != nil {
+				b.Fatal(err)
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				rows, err := db.Query("SELECT d FROM events")
+				if err != nil {
+					b.Fatal(err)
+				}
+				var d time.Time
+				for rows.Next() {
+					if err := rows.Scan(&d); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err := rows.Err(); err != nil {
+					b.Fatal(err)
+				}
+				if d.IsZero() {
+					b.Fatal("missing date")
+				}
+			}
+		})
+	}
+}
