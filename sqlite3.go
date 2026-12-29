@@ -1295,6 +1295,26 @@ func (c *SQLiteConn) Query(query string, args []driver.Value) (driver.Rows, erro
 	return c.query(context.Background(), query, valueToNamedValue(args))
 }
 
+// emptyQueryTail reports whether the text after a statement contains only
+// separators and comments. Preparing the next statement to check this would
+// run prepare-time PRAGMAs before closing the current rows.
+func emptyQueryTail(tail string) bool {
+	for {
+		tail = strings.TrimLeft(tail, "; \t\n\r\f")
+		switch {
+		case tail == "":
+			return true
+		case strings.HasPrefix(tail, "--"):
+			_, tail, _ = strings.Cut(tail, "\n")
+		// SQLite tokenizes a bare "/*" as a slash, not a comment.
+		case len(tail) > 2 && strings.HasPrefix(tail, "/*"):
+			_, tail, _ = strings.Cut(tail[2:], "*/")
+		default:
+			return false
+		}
+	}
+}
+
 func (c *SQLiteConn) query(ctx context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
 	sqlOffset := 0
 	start := 0
@@ -1330,7 +1350,7 @@ func (c *SQLiteConn) query(ctx context.Context, query string, args []driver.Name
 		}
 		start += na
 		tail := ss.t
-		if tail == "" {
+		if tail == "" || emptyQueryTail(tail) {
 			return rows, nil
 		}
 		sqlOffset += ss.tailOffset

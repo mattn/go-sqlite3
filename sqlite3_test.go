@@ -2521,6 +2521,34 @@ func TestQueryCommentOnly(t *testing.T) {
 	}
 }
 
+func TestQueryTrailingCommentOrSemicolon(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	for _, q := range []string{
+		"SELECT ?; -- trailing comment",
+		"SELECT ?; /* end */",
+		"SELECT ?;;",
+		"SELECT ?; /* ; */ ; -- last",
+		"SELECT ? - 1; /* comment */ SELECT 42",
+		"SELECT 1; -- first\n SELECT ?; -- last",
+		"SELECT ? - 1; -- first\n SELECT 42",
+	} {
+		var got int
+		if err := db.QueryRow(q, 42).Scan(&got); err != nil {
+			t.Errorf("QueryRow(%q): %v", q, err)
+		} else if got != 42 {
+			t.Errorf("QueryRow(%q): got %d, want 42", q, got)
+		}
+	}
+	if err := db.QueryRow("SELECT 42; /*").Err(); err == nil {
+		t.Error("expected a syntax error for a bare /*")
+	}
+}
+
 var customFunctionOnce sync.Once
 
 func BenchmarkCustomFunctions(b *testing.B) {
