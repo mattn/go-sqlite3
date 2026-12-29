@@ -432,8 +432,6 @@ func callbackRet(typ reflect.Type) (callbackRetConverter, error) {
 		if typ.NumMethod() == 0 {
 			return callbackRetGeneric, nil
 		}
-
-		fallthrough
 	case reflect.Slice:
 		if typ.Elem().Kind() != reflect.Uint8 {
 			return nil, errors.New("the only supported slice type is []byte")
@@ -445,9 +443,8 @@ func callbackRet(typ reflect.Type) (callbackRetConverter, error) {
 		return callbackRetInteger, nil
 	case reflect.Float32, reflect.Float64:
 		return callbackRetFloat, nil
-	default:
-		return nil, fmt.Errorf("don't know how to convert to %s", typ)
 	}
+	return nil, fmt.Errorf("don't know how to convert to %s", typ)
 }
 
 func callbackError(ctx *C.sqlite3_context, err error) {

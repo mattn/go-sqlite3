@@ -9,6 +9,7 @@ package sqlite3
 
 import (
 	"errors"
+	"fmt"
 	"math"
 	"reflect"
 	"testing"
@@ -112,5 +113,12 @@ func TestCallbackReturnAny(t *testing.T) {
 	_, err := callbackRet(typ.Out(0))
 	if err != nil {
 		t.Errorf("Expected valid callback for any return type, got: %s", err)
+	}
+}
+
+func TestCallbackReturnUnsupportedInterface(t *testing.T) {
+	udf := func() fmt.Stringer { return nil }
+	if _, err := callbackRet(reflect.TypeOf(udf).Out(0)); err == nil {
+		t.Fatal("expected an error for a callback returning fmt.Stringer")
 	}
 }
