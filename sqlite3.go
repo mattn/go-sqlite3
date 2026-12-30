@@ -181,6 +181,7 @@ _sqlite3_fkey_write_current(sqlite3* db, sqlite3_stmt* stmt, int mode)
 #endif
 }
 
+#if SQLITE_VERSION_NUMBER >= 3010000
 // Returns 2 if the SQL may defer foreign key checks, 1 if it mentions any
 // other PRAGMA, 0 otherwise.
 static int
@@ -189,6 +190,10 @@ _sqlite3_mentions_pragma(const char* sql)
   if (sqlite3_strlike("%pragma%", sql, 0) != 0) return 0;
   return sqlite3_strlike("%defer_foreign_keys%", sql, 0) == 0 ? 2 : 1;
 }
+#else
+// SQLite versions without sqlite3_strlike predate statement cache support.
+static int _sqlite3_mentions_pragma(const char* sql) { return 0; }
+#endif
 
 // Reports whether a statement may be cached: 1 for a read-only statement,
 // 2 for a write with foreign keys off, 3 for a write with foreign keys on.
