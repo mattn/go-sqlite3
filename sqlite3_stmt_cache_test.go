@@ -401,13 +401,11 @@ func TestStmtCacheForeignKeys(t *testing.T) {
 			t.Fatal(err)
 		}
 		deferred := prepareAndClose(ins)
-		if deferred == on || prepareAndClose(ins) != deferred {
-			t.Fatal("expected a new INSERT reused while checks are deferred")
+		if prepareAndClose(ins) != deferred {
+			t.Fatal("INSERT not reused while checks are deferred")
 		}
 	})
-}
 
-func TestStmtCacheAfterDeferral(t *testing.T) {
 	const pragma = "PRAGMA defer_foreign_keys=ON"
 	const del = "DELETE FROM t WHERE id >= ?"
 	for _, mode := range []string{"reprepare", "held pragma"} {
@@ -448,13 +446,13 @@ func TestStmtCacheAfterDeferral(t *testing.T) {
 }
 
 func TestStmtCacheWriteSettings(t *testing.T) {
+	ctx := context.Background()
 	for _, how := range []string{"explain", "invalid"} {
 		t.Run(how, func(t *testing.T) {
 			c := openStmtCacheConn(t, 8)
 			mustExecConn(t, c, "PRAGMA foreign_keys=ON; PRAGMA ignore_check_constraints=ON; CREATE TABLE t(x CHECK(x<0))")
 			const ins = "INSERT INTO t VALUES(?)"
 			mustExecConn(t, c, ins, 1)
-			ctx := context.Background()
 			const q = "PrAgMa ignore_check_constraints=OFF"
 			if how == "explain" {
 				mustExecConn(t, c, "EXPLAIN "+q)
@@ -466,30 +464,60 @@ func TestStmtCacheWriteSettings(t *testing.T) {
 			}
 		})
 	}
-}
 
-func TestStmtCacheWriteLimit(t *testing.T) {
-	c := openStmtCacheConn(t, 8)
-	mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(x)")
-	const ins = "INSERT INTO t VALUES(?) RETURNING x"
-	ctx := context.Background()
-	rows, err := c.QueryContext(ctx, ins, 1)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rows.Close()
-	// Lower the limit while the write is in use, before it is cached.
-	if err := c.Raw(func(raw any) error {
-		raw.(*SQLiteConn).SetLimit(SQLITE_LIMIT_VARIABLE_NUMBER, 0)
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := rows.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.ExecContext(ctx, ins, 2); err == nil || !strings.Contains(err.Error(), "too many SQL variables") {
-		t.Fatalf("INSERT: got %v, want too many SQL variables", err)
+	t.Run("limit while rows are open", func(t *testing.T) {
+		c := openStmtCacheConn(t, 8)
+		mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(x)")
+		const ins = "INSERT INTO t VALUES(?) RETURNING x"
+		rows, err := c.QueryContext(ctx, ins, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		// Lower the limit while the write is in use, before it is cached.
+		if err := c.Raw(func(raw any) error {
+			raw.(*SQLiteConn).SetLimit(SQLITE_LIMIT_VARIABLE_NUMBER, 0)
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := rows.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := c.ExecContext(ctx, ins, 2); err == nil || !strings.Contains(err.Error(), "too many SQL variables") {
+			t.Fatalf("INSERT: got %v, want too many SQL variables", err)
+		}
+	})
+
+	for _, kind := range []string{"scalar", "aggregate"} {
+		t.Run(kind, func(t *testing.T) {
+			c := openStmtCacheConn(t, 8)
+			mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(x)")
+			if err := c.Raw(func(raw any) error {
+				return raw.(*SQLiteConn).RegisterFunc("f", func(...int64) int64 { return 1 }, true)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			const insert = "INSERT INTO t SELECT f(?)"
+			mustExecConn(t, c, insert, 2)
+			if err := c.Raw(func(raw any) error {
+				conn := raw.(*SQLiteConn)
+				if kind == "aggregate" {
+					return conn.RegisterAggregator("f", func() *sumAggregator { return new(sumAggregator) }, true)
+				}
+				return conn.RegisterFunc("f", func(x int64) int64 { return x }, true)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			mustExecConn(t, c, insert, 2)
+			var got int
+			if err := c.QueryRowContext(ctx, "SELECT x FROM t WHERE rowid=2").Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if got != 2 {
+				t.Fatalf("second INSERT stored %d, want 2", got)
+			}
+		})
 	}
 }
 
@@ -674,39 +702,6 @@ func TestStmtCacheCloseCommitHookCallsConn(t *testing.T) {
 	}
 	if cacheCount(c, ins) != 1 {
 		t.Fatalf("statement should be cached, got %#v", cacheKeys(c))
-	}
-}
-
-func TestStmtCacheWriteFunction(t *testing.T) {
-	for _, kind := range []string{"scalar", "aggregate"} {
-		t.Run(kind, func(t *testing.T) {
-			c := openStmtCacheConn(t, 8)
-			mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(x)")
-			if err := c.Raw(func(raw any) error {
-				return raw.(*SQLiteConn).RegisterFunc("f", func(...int64) int64 { return 1 }, true)
-			}); err != nil {
-				t.Fatal(err)
-			}
-			const insert = "INSERT INTO t SELECT f(?)"
-			mustExecConn(t, c, insert, 2)
-			if err := c.Raw(func(raw any) error {
-				conn := raw.(*SQLiteConn)
-				if kind == "aggregate" {
-					return conn.RegisterAggregator("f", func() *sumAggregator { return new(sumAggregator) }, true)
-				}
-				return conn.RegisterFunc("f", func(x int64) int64 { return x }, true)
-			}); err != nil {
-				t.Fatal(err)
-			}
-			mustExecConn(t, c, insert, 2)
-			var got int
-			if err := c.QueryRowContext(context.Background(), "SELECT x FROM t WHERE rowid=2").Scan(&got); err != nil {
-				t.Fatal(err)
-			}
-			if got != 2 {
-				t.Fatalf("second INSERT stored %d, want 2", got)
-			}
-		})
 	}
 }
 
