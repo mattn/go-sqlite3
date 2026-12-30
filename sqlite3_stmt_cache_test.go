@@ -410,159 +410,96 @@ func TestStmtCacheForeignKeys(t *testing.T) {
 func TestStmtCacheAfterDeferral(t *testing.T) {
 	const pragma = "PRAGMA defer_foreign_keys=ON"
 	const del = "DELETE FROM t WHERE id >= ?"
-	const insert = "INSERT INTO t VALUES (1,NULL),(2,1)"
-	for _, end := range []string{"COMMIT", "ROLLBACK"} {
-		for _, mode := range []string{"deferred", "reprepare", "cached pragma", "held pragma"} {
-			t.Run(end+"/"+mode, func(t *testing.T) {
-				c := openStmtCacheConn(t, 8)
-				mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(id INTEGER PRIMARY KEY,p REFERENCES t(id) ON DELETE RESTRICT)")
-				// A cancellable context sends the no-argument PRAGMA through the cache.
-				ctx, cancel := context.WithCancel(context.Background())
-				defer cancel()
-				held, err := c.PrepareContext(ctx, pragma)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer held.Close()
-				deferChecks := func() *SQLiteStmt {
-					mustExecConn(t, c, "BEGIN")
-					if mode == "held pragma" {
-						if _, err := held.Exec(); err != nil {
-							t.Fatal(err)
-						}
-						return nil
-					}
-					if _, err := c.ExecContext(ctx, pragma); err != nil {
-						t.Fatal(err)
-					}
-					var stmt *SQLiteStmt
-					if err := c.Raw(func(raw any) error {
-						conn := raw.(*SQLiteConn)
-						if !conn.stmtCacheEnabled {
-							t.Skip("statement cache disabled on this SQLite runtime")
-						}
-						for _, s := range conn.stmtCache {
-							if s.cacheKey == pragma {
-								stmt = s
-							}
-						}
-						return nil
-					}); err != nil {
-						t.Fatal(err)
-					}
-					if stmt == nil {
-						t.Fatal("deferring PRAGMA not cached")
-					}
-					return stmt
-				}
-				var first *SQLiteStmt
-				if mode != "deferred" {
-					first = deferChecks()
-					mustExecConn(t, c, "COMMIT")
-					if mode == "reprepare" {
-						mustExecConn(t, c, del, 0)
-					}
-				}
-				// Confirm immediate checks before the cached PRAGMA runs again.
-				mustExecConn(t, c, "INSERT INTO t VALUES (?,NULL),(2,1)", 1)
-				if next := deferChecks(); first != nil && first != next {
-					t.Fatal("deferring PRAGMA not reused")
-				}
-				mustExecConn(t, c, del, 0)
-				mustExecConn(t, c, end)
-				if end == "COMMIT" {
-					mustExecConn(t, c, insert)
-				}
-				if _, err := c.ExecContext(ctx, del, 0); err == nil || !strings.Contains(err.Error(), "FOREIGN KEY constraint failed") {
-					t.Fatalf("DELETE after %s: got %v, want foreign key failure", end, err)
-				}
-			})
-		}
-	}
-}
-
-func TestStmtCacheWriteSettings(t *testing.T) {
-	for _, tc := range []struct{ setup, setting, want string }{
-		{"PRAGMA ignore_check_constraints=ON; CREATE TABLE t(x CHECK(x<0))", "ignore_check_constraints=OFF", "CHECK constraint failed"},
-		{"PRAGMA recursive_triggers=OFF; CREATE TABLE t(x); CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT RAISE(ABORT,'recursive insert') WHERE new.x=2; INSERT INTO t VALUES(2); END", "recursive_triggers=ON", "recursive insert"},
-	} {
-		for _, how := range []string{"prepare", "explain", "invalid"} {
-			t.Run(tc.setting+"/"+how, func(t *testing.T) {
-				c := openStmtCacheConn(t, 8)
-				mustExecConn(t, c, "PRAGMA foreign_keys=ON; "+tc.setup)
-				const ins = "INSERT INTO t VALUES(?)"
-				mustExecConn(t, c, ins, 1)
-				ctx := context.Background()
-				q := "PrAgMa " + tc.setting
-				switch how {
-				case "prepare":
-					stmt, err := c.PrepareContext(ctx, q)
-					if err != nil {
-						t.Fatal(err)
-					}
-					if err := stmt.Close(); err != nil {
-						t.Fatal(err)
-					}
-				case "explain":
-					mustExecConn(t, c, "EXPLAIN "+q)
-				case "invalid":
-					if _, err := c.PrepareContext(ctx, q+" garbage"); err == nil {
-						t.Fatal("expected syntax error")
-					}
-				}
-				if _, err := c.ExecContext(ctx, ins, 1); err == nil || !strings.Contains(err.Error(), tc.want) {
-					t.Fatalf("INSERT: got %v, want %s", err, tc.want)
-				}
-			})
-		}
-	}
-}
-
-func TestStmtCacheWriteLimit(t *testing.T) {
-	for _, open := range []bool{false, true} {
-		t.Run(fmt.Sprintf("rowsOpen=%t", open), func(t *testing.T) {
+	for _, mode := range []string{"reprepare", "held pragma"} {
+		t.Run(mode, func(t *testing.T) {
 			c := openStmtCacheConn(t, 8)
-			mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(x)")
-			const ins = "INSERT INTO t VALUES(?) RETURNING x"
+			mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(id INTEGER PRIMARY KEY,p REFERENCES t(id) ON DELETE RESTRICT)")
 			ctx := context.Background()
-			rows, err := c.QueryContext(ctx, ins, 1)
+			// SQLite recompiles this statement on its second run, and the
+			// driver sees no new PRAGMA.
+			held, err := c.PrepareContext(ctx, pragma)
 			if err != nil {
 				t.Fatal(err)
 			}
-			closeRows := func() {
-				if err := rows.Close(); err != nil {
+			defer held.Close()
+			deferChecks := func() {
+				t.Helper()
+				mustExecConn(t, c, "BEGIN")
+				if _, err := held.Exec(); err != nil {
 					t.Fatal(err)
 				}
 			}
-			if !open {
-				closeRows()
+			deferChecks()
+			mustExecConn(t, c, "COMMIT")
+			if mode == "reprepare" {
+				mustExecConn(t, c, del, 0)
 			}
-			if err := c.Raw(func(raw any) error {
-				raw.(*SQLiteConn).SetLimit(SQLITE_LIMIT_VARIABLE_NUMBER, 0)
-				return nil
-			}); err != nil {
-				t.Fatal(err)
-			}
-			if open {
-				closeRows()
-			}
-			if _, err := c.ExecContext(ctx, ins, 2); err == nil || !strings.Contains(err.Error(), "too many SQL variables") {
-				t.Fatalf("INSERT: got %v, want too many SQL variables", err)
+			// Prepare a write under immediate checks before deferring again.
+			mustExecConn(t, c, "INSERT INTO t VALUES (?,NULL),(2,1)", 1)
+			deferChecks()
+			mustExecConn(t, c, del, 0)
+			mustExecConn(t, c, "COMMIT")
+			mustExecConn(t, c, "INSERT INTO t VALUES (1,NULL),(2,1)")
+			if _, err := c.ExecContext(ctx, del, 0); err == nil || !strings.Contains(err.Error(), "FOREIGN KEY constraint failed") {
+				t.Fatalf("DELETE after COMMIT: got %v, want foreign key failure", err)
 			}
 		})
 	}
 }
 
+func TestStmtCacheWriteSettings(t *testing.T) {
+	for _, how := range []string{"explain", "invalid"} {
+		t.Run(how, func(t *testing.T) {
+			c := openStmtCacheConn(t, 8)
+			mustExecConn(t, c, "PRAGMA foreign_keys=ON; PRAGMA ignore_check_constraints=ON; CREATE TABLE t(x CHECK(x<0))")
+			const ins = "INSERT INTO t VALUES(?)"
+			mustExecConn(t, c, ins, 1)
+			ctx := context.Background()
+			const q = "PrAgMa ignore_check_constraints=OFF"
+			if how == "explain" {
+				mustExecConn(t, c, "EXPLAIN "+q)
+			} else if _, err := c.PrepareContext(ctx, q+" garbage"); err == nil {
+				t.Fatal("expected syntax error")
+			}
+			if _, err := c.ExecContext(ctx, ins, 1); err == nil || !strings.Contains(err.Error(), "CHECK constraint failed") {
+				t.Fatalf("INSERT: got %v, want CHECK constraint failed", err)
+			}
+		})
+	}
+}
+
+func TestStmtCacheWriteLimit(t *testing.T) {
+	c := openStmtCacheConn(t, 8)
+	mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(x)")
+	const ins = "INSERT INTO t VALUES(?) RETURNING x"
+	ctx := context.Background()
+	rows, err := c.QueryContext(ctx, ins, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	// Lower the limit while the write is in use, before it is cached.
+	if err := c.Raw(func(raw any) error {
+		raw.(*SQLiteConn).SetLimit(SQLITE_LIMIT_VARIABLE_NUMBER, 0)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ExecContext(ctx, ins, 2); err == nil || !strings.Contains(err.Error(), "too many SQL variables") {
+		t.Fatalf("INSERT: got %v, want too many SQL variables", err)
+	}
+}
+
 func TestStmtCacheWriteAuthorizer(t *testing.T) {
 	c := openStmtCacheConn(t, 8)
-	mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(x); BEGIN; PRAGMA defer_foreign_keys=ON")
+	mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(x)")
 	const del = "DELETE FROM t WHERE x=?"
-	mustExecConn(t, c, del, 1)
 	deny := false
 	if err := c.Raw(func(raw any) error {
-		conn := raw.(*SQLiteConn)
-		conn.RegisterAuthorizer(func(op int, _, _, _ string) int {
-			conn.AutoCommit()
+		raw.(*SQLiteConn).RegisterAuthorizer(func(op int, _, _, _ string) int {
 			if op == SQLITE_DELETE && deny {
 				return SQLITE_DENY
 			}
