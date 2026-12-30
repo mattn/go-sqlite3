@@ -25,7 +25,7 @@ func TestStmtCacheWriteTrace(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := openStmtCacheConn(t, 8)
-			mustExecConn(t, c, "PRAGMA foreign_keys=ON; PRAGMA ignore_check_constraints=ON; CREATE TABLE t(x CHECK(x<0))")
+			mustExecConn(t, c, "PRAGMA foreign_keys=ON; PRAGMA defer_foreign_keys=OFF; PRAGMA ignore_check_constraints=ON; CREATE TABLE t(x CHECK(x<0))")
 			const ins = "INSERT INTO t VALUES(?)"
 			if tc.reuse {
 				mustExecConn(t, c, "BEGIN; PRAGMA defer_foreign_keys=ON")
@@ -81,7 +81,7 @@ func TestStmtCacheImmediateTrace(t *testing.T) {
 	mustExecConn(t, c, "INSERT INTO t VALUES(?)", 1)
 	mustExecConn(t, c, "UPDATE t SET x=?", 2)
 	mustExecConn(t, c, "DELETE FROM t WHERE x=?", 2)
-	if probes != 1 {
-		t.Fatalf("got %d deferral queries, want 1", probes)
+	if probes != 0 {
+		t.Fatalf("got %d deferral queries, want 0", probes)
 	}
 }

@@ -181,20 +181,22 @@ _sqlite3_fkey_write_current(sqlite3* db, sqlite3_stmt* stmt, int mode)
 #endif
 }
 
+// Returns 2 if the SQL may defer foreign key checks, 1 if it mentions any
+// other PRAGMA, 0 otherwise.
 static int
 _sqlite3_mentions_pragma(const char* sql)
 {
-  return sqlite3_strlike("%pragma%", sql, 0) == 0;
+  if (sqlite3_strlike("%pragma%", sql, 0) != 0) return 0;
+  return sqlite3_strlike("%defer_foreign_keys%", sql, 0) == 0 ? 2 : 1;
 }
 
 // Reports whether a statement may be cached: 1 for a read-only statement,
-// 2 for a write with foreign keys off, 3 with foreign keys on, 5 for a
-// read-only statement mentioning a PRAGMA, 0 otherwise.
+// 2 for a write with foreign keys off, 3 for a write with foreign keys on.
 static int
 _sqlite3_stmt_cacheable(sqlite3* db, sqlite3_stmt* stmt)
 {
   if (sqlite3_stmt_readonly(stmt)) {
-    return _sqlite3_mentions_pragma(sqlite3_sql(stmt)) ? 5 : 1;
+    return 1;
   }
   return _sqlite3_fkeys_enabled(db) ? 3 : 2;
 }
@@ -650,11 +652,11 @@ type SQLiteConn struct {
 	// only field safe to read without the lock.
 	stmtCache        []*SQLiteStmt
 	stmtCacheEnabled bool
-	// Track settings that can change without expiring prepared writes.
-	settings    uint
-	immediateAt uint // settings at the last confirmation of immediate checks
-	immediate   bool
-	fkeyWrites  bool // start tracking PRAGMAs at the first write with foreign keys on
+	// settings counts changes that may not expire prepared writes.
+	settings uint
+	// mayDefer is set once any SQL that can defer foreign key checks is
+	// prepared. SQLite may recompile it unseen, so it is never cleared.
+	mayDefer bool
 }
 
 // SQLiteTx implements driver.Tx.
@@ -676,7 +678,6 @@ type SQLiteStmt struct {
 	cacheKey    string
 	// cachedWrite marks a write reusable only while foreign keys stay off.
 	cachedWrite bool
-	pragma      bool
 	fkeyMode    C.int // 3 for immediate checks, 4 for deferred checks, otherwise 0
 	settings    uint  // c.settings when a write with fkeyMode was prepared
 	metadata    *sqliteStmtMetadata
@@ -1058,7 +1059,8 @@ func (c *SQLiteConn) RegisterFunc(name string, impl any, pure bool) error {
 	if pure {
 		opts |= C.SQLITE_DETERMINISTIC
 	}
-	if rv := sqlite3CreateFunction(c.db, cname, C.int(numArgs), C.int(opts), newHandle(c, &fi), C.callbackTrampoline, nil, nil); rv != C.SQLITE_OK {
+	rv := sqlite3CreateFunction(c.db, cname, C.int(numArgs), C.int(opts), newHandle(c, &fi), C.callbackTrampoline, nil, nil)
+	if rv != C.SQLITE_OK {
 		return c.lastError()
 	}
 	c.settings++
@@ -1190,7 +1192,8 @@ func (c *SQLiteConn) RegisterAggregator(name string, impl any, pure bool) error 
 	if pure {
 		opts |= C.SQLITE_DETERMINISTIC
 	}
-	if rv := sqlite3CreateFunction(c.db, cname, C.int(stepNArgs), C.int(opts), newHandle(c, &ai), nil, C.stepTrampoline, C.doneTrampoline); rv != C.SQLITE_OK {
+	rv := sqlite3CreateFunction(c.db, cname, C.int(stepNArgs), C.int(opts), newHandle(c, &ai), nil, C.stepTrampoline, C.doneTrampoline)
+	if rv != C.SQLITE_OK {
 		return c.lastError()
 	}
 	c.settings++
@@ -2356,8 +2359,12 @@ func (c *SQLiteConn) Prepare(query string) (driver.Stmt, error) {
 // A PRAGMA can change a setting during prepare, even if prepare fails or
 // the statement is never stepped. A false match only costs a recompile.
 func (c *SQLiteConn) noteSettings(query *C.char) {
-	if c.fkeyWrites && C._sqlite3_mentions_pragma(query) != 0 {
+	if !c.stmtCacheEnabled {
+		return
+	}
+	if pragma := C._sqlite3_mentions_pragma(query); pragma != 0 {
 		c.settings++
+		c.mayDefer = c.mayDefer || pragma == 2
 	}
 }
 
@@ -2392,7 +2399,7 @@ func sqlTail(query, tail *C.char) (string, int) {
 	return strings.TrimSpace(left), offset
 }
 
-func (c *SQLiteConn) foreignKeyMode(settings uint) C.int {
+func (c *SQLiteConn) foreignKeyMode() C.int {
 	// An authorizer may change its answer, so ask it every time.
 	c.authorizerMu.Lock()
 	hasAuthorizer := c.authorizerHandle != nil
@@ -2400,24 +2407,18 @@ func (c *SQLiteConn) foreignKeyMode(settings uint) C.int {
 	if hasAuthorizer {
 		return 0
 	}
-	if c.immediate && c.immediateAt == settings {
+	if !c.mayDefer {
 		return 3
 	}
-	c.fkeyWrites = true
 	deferred := C._sqlite3_fkeys_deferred(c.db)
 	if deferred < 0 {
 		return 0
 	}
-	c.immediate, c.immediateAt = deferred == 0, settings
 	return 3 + deferred
 }
 
 func (c *SQLiteConn) prepareWithCache(ctx context.Context, query string) (driver.Stmt, error) {
 	if stmt := c.takeCachedStmt(query); stmt != nil {
-		// SQLite can recompile a cached PRAGMA and turn deferral back on.
-		if stmt.pragma {
-			c.immediate = false
-		}
 		// The deferral PRAGMA can run a trace callback that changes settings.
 		if stmt.fkeyMode == 0 || stmt.settings == c.settings &&
 			C._sqlite3_fkey_write_current(c.db, stmt.s, stmt.fkeyMode) != 0 && stmt.settings == c.settings {
@@ -2436,14 +2437,14 @@ func (c *SQLiteConn) prepareWithCache(ctx context.Context, query string) (driver
 	// them when defer_foreign_keys resets at commit or rollback. Remember
 	// whether checks were deferred so we can verify that on reuse.
 	if ss.t == "" && c.stmtCacheEnabled && ss.s != nil {
-		switch mode := C._sqlite3_stmt_cacheable(c.db, ss.s); mode {
-		case 1, 5:
-			ss.cacheKey, ss.pragma = query, mode == 5
+		switch C._sqlite3_stmt_cacheable(c.db, ss.s) {
+		case 1:
+			ss.cacheKey = query
 		case 2:
 			ss.cacheKey = query
 			ss.cachedWrite = true
 		case 3:
-			if mode := c.foreignKeyMode(settings); mode != 0 {
+			if mode := c.foreignKeyMode(); mode != 0 {
 				ss.cacheKey, ss.fkeyMode, ss.settings = query, mode, settings
 			}
 		}

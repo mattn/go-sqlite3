@@ -412,15 +412,26 @@ func TestStmtCacheAfterDeferral(t *testing.T) {
 	const del = "DELETE FROM t WHERE id >= ?"
 	const insert = "INSERT INTO t VALUES (1,NULL),(2,1)"
 	for _, end := range []string{"COMMIT", "ROLLBACK"} {
-		for _, mode := range []string{"deferred", "reprepare", "cached pragma"} {
+		for _, mode := range []string{"deferred", "reprepare", "cached pragma", "held pragma"} {
 			t.Run(end+"/"+mode, func(t *testing.T) {
 				c := openStmtCacheConn(t, 8)
 				mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(id INTEGER PRIMARY KEY,p REFERENCES t(id) ON DELETE RESTRICT)")
 				// A cancellable context sends the no-argument PRAGMA through the cache.
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
+				held, err := c.PrepareContext(ctx, pragma)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer held.Close()
 				deferChecks := func() *SQLiteStmt {
 					mustExecConn(t, c, "BEGIN")
+					if mode == "held pragma" {
+						if _, err := held.Exec(); err != nil {
+							t.Fatal(err)
+						}
+						return nil
+					}
 					if _, err := c.ExecContext(ctx, pragma); err != nil {
 						t.Fatal(err)
 					}
