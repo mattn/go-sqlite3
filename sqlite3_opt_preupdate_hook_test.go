@@ -9,9 +9,41 @@
 package sqlite3
 
 import (
+	"context"
 	"database/sql"
 	"testing"
 )
+
+func TestStmtCachePreUpdateHook(t *testing.T) {
+	c := openStmtCacheConn(t, 8)
+	mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(x)")
+	// A cancellable context sends the parameterless DELETE through the cache.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	clearTable := func() {
+		t.Helper()
+		if _, err := c.ExecContext(ctx, "DELETE FROM t"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clearTable()
+	mustExecConn(t, c, "INSERT INTO t VALUES (1), (2)")
+	deletes := 0
+	if err := c.Raw(func(raw any) error {
+		raw.(*SQLiteConn).RegisterPreUpdateHook(func(data SQLitePreUpdateData) {
+			if data.Op == SQLITE_DELETE {
+				deletes++
+			}
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	clearTable()
+	if deletes != 2 {
+		t.Fatalf("pre-update hook saw %d deletes, want 2", deletes)
+	}
+}
 
 type preUpdateHookDataForTest struct {
 	databaseName string

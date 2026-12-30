@@ -37,7 +37,7 @@ import (
 // removed. If callback is nil the existing hook (if any) will be removed
 // without creating a new one.
 func (c *SQLiteConn) RegisterPreUpdateHook(callback func(SQLitePreUpdateData)) {
-	if callback == nil {
+	if c.settings++; callback == nil {
 		C.sqlite3_preupdate_hook(c.db, nil, nil)
 	} else {
 		C.sqlite3_preupdate_hook(c.db, (*[0]byte)(unsafe.Pointer(C.preUpdateHookTrampoline)), unsafe.Pointer(newHandle(c, callback)))

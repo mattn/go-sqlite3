@@ -63,3 +63,25 @@ func TestStmtCacheWriteTrace(t *testing.T) {
 		})
 	}
 }
+
+func TestStmtCacheImmediateTrace(t *testing.T) {
+	c := openStmtCacheConn(t, 8)
+	mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(x)")
+	probes := 0
+	if err := c.Raw(func(raw any) error {
+		return raw.(*SQLiteConn).SetTrace(&TraceConfig{EventMask: TraceStmt, Callback: func(info TraceInfo) int {
+			if info.StmtOrTrigger == "PRAGMA defer_foreign_keys" {
+				probes++
+			}
+			return 0
+		}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustExecConn(t, c, "INSERT INTO t VALUES(?)", 1)
+	mustExecConn(t, c, "UPDATE t SET x=?", 2)
+	mustExecConn(t, c, "DELETE FROM t WHERE x=?", 2)
+	if probes != 1 {
+		t.Fatalf("got %d deferral queries, want 1", probes)
+	}
+}

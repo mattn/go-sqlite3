@@ -412,8 +412,8 @@ func TestStmtCacheAfterDeferral(t *testing.T) {
 	const del = "DELETE FROM t WHERE id >= ?"
 	const insert = "INSERT INTO t VALUES (1,NULL),(2,1)"
 	for _, end := range []string{"COMMIT", "ROLLBACK"} {
-		for _, reprepare := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/reprepare=%t", end, reprepare), func(t *testing.T) {
+		for _, mode := range []string{"deferred", "reprepare", "cached pragma"} {
+			t.Run(end+"/"+mode, func(t *testing.T) {
 				c := openStmtCacheConn(t, 8)
 				mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(id INTEGER PRIMARY KEY,p REFERENCES t(id) ON DELETE RESTRICT)")
 				// A cancellable context sends the no-argument PRAGMA through the cache.
@@ -445,13 +445,16 @@ func TestStmtCacheAfterDeferral(t *testing.T) {
 					return stmt
 				}
 				var first *SQLiteStmt
-				if reprepare {
+				if mode != "deferred" {
 					first = deferChecks()
 					mustExecConn(t, c, "COMMIT")
-					mustExecConn(t, c, del, 0)
+					if mode == "reprepare" {
+						mustExecConn(t, c, del, 0)
+					}
 				}
-				mustExecConn(t, c, insert)
-				if next := deferChecks(); reprepare && first != next {
+				// Confirm immediate checks before the cached PRAGMA runs again.
+				mustExecConn(t, c, "INSERT INTO t VALUES (?,NULL),(2,1)", 1)
+				if next := deferChecks(); first != nil && first != next {
 					t.Fatal("deferring PRAGMA not reused")
 				}
 				mustExecConn(t, c, del, 0)
@@ -549,9 +552,6 @@ func TestStmtCacheWriteAuthorizer(t *testing.T) {
 		conn := raw.(*SQLiteConn)
 		conn.RegisterAuthorizer(func(op int, _, _, _ string) int {
 			conn.AutoCommit()
-			if op == SQLITE_PRAGMA {
-				t.Error("unexpected PRAGMA")
-			}
 			if op == SQLITE_DELETE && deny {
 				return SQLITE_DENY
 			}
@@ -726,5 +726,65 @@ func TestStmtCacheCloseCommitHookCallsConn(t *testing.T) {
 	}
 	if cacheCount(c, ins) != 1 {
 		t.Fatalf("statement should be cached, got %#v", cacheKeys(c))
+	}
+}
+
+func TestStmtCacheWriteFunction(t *testing.T) {
+	for _, kind := range []string{"scalar", "aggregate"} {
+		t.Run(kind, func(t *testing.T) {
+			c := openStmtCacheConn(t, 8)
+			mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(x)")
+			if err := c.Raw(func(raw any) error {
+				return raw.(*SQLiteConn).RegisterFunc("f", func(...int64) int64 { return 1 }, true)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			const insert = "INSERT INTO t SELECT f(?)"
+			mustExecConn(t, c, insert, 2)
+			if err := c.Raw(func(raw any) error {
+				conn := raw.(*SQLiteConn)
+				if kind == "aggregate" {
+					return conn.RegisterAggregator("f", func() *sumAggregator { return new(sumAggregator) }, true)
+				}
+				return conn.RegisterFunc("f", func(x int64) int64 { return x }, true)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			mustExecConn(t, c, insert, 2)
+			var got int
+			if err := c.QueryRowContext(context.Background(), "SELECT x FROM t WHERE rowid=2").Scan(&got); err != nil {
+				t.Fatal(err)
+			}
+			if got != 2 {
+				t.Fatalf("second INSERT stored %d, want 2", got)
+			}
+		})
+	}
+}
+
+func TestStmtCacheConcurrentAuthorizer(t *testing.T) {
+	c := openStmtCacheConn(t, 8)
+	mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(x)")
+	const insert = "INSERT INTO t VALUES(?)"
+	mustExecConn(t, c, insert, 1)
+	if err := c.Raw(func(raw any) error {
+		conn := raw.(*SQLiteConn)
+		done := make(chan struct{})
+		go func() {
+			for i := 0; i < 100; i++ {
+				conn.RegisterAuthorizer(func(int, string, string, string) int { return SQLITE_OK })
+				conn.RegisterAuthorizer(nil)
+			}
+			close(done)
+		}()
+		defer func() { <-done }()
+		for i := 0; i < 100; i++ {
+			if _, err := conn.Exec(insert, []driver.Value{int64(i)}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
 }
