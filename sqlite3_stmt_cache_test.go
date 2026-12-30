@@ -312,9 +312,7 @@ func TestStmtCacheInTransaction(t *testing.T) {
 // TestStmtCacheForeignKeys verifies that turning the statement cache on does
 // not let a write skip a foreign key check (issue #1478). SQLite compiles
 // foreign_keys and defer_foreign_keys into a write statement at prepare time
-// and does not expire that statement when the setting later changes. With the
-// cache on, both writes below must fail the same way they do with it off, and
-// a write must not occupy a cache slot that a SELECT does.
+// and does not always expire that statement when the setting changes.
 func TestStmtCacheForeignKeys(t *testing.T) {
 	for _, cache := range []int{0, 16} {
 		t.Run(fmt.Sprintf("defer_foreign_keys/cache=%d", cache), func(t *testing.T) {
@@ -372,7 +370,7 @@ func TestStmtCacheForeignKeys(t *testing.T) {
 			t.Fatal(err)
 		}
 		ctx := context.Background()
-		prepareAndClose := func(q string) {
+		prepareAndClose := func(q string) driver.Stmt {
 			t.Helper()
 			stmt, err := c.prepareWithCache(ctx, q)
 			if err != nil {
@@ -381,34 +379,193 @@ func TestStmtCacheForeignKeys(t *testing.T) {
 			if err := stmt.Close(); err != nil {
 				t.Fatalf("Close(%q): %v", q, err)
 			}
+			return stmt
 		}
 		const sel = "SELECT id FROM t"
 		const ins = "INSERT INTO t (id) VALUES (?)"
-		const del = "DELETE FROM t WHERE id = ?"
-
-		// Foreign keys off: writes have no foreign key checks to get
-		// wrong, so they are cached along with reads.
-		prepareAndClose(sel)
-		prepareAndClose(ins)
-		if cacheCount(c, sel) != 1 || cacheCount(c, ins) != 1 {
-			t.Fatalf("SELECT and INSERT should be cached with foreign keys off, got %#v", cacheKeys(c))
+		read, off := prepareAndClose(sel), prepareAndClose(ins)
+		if prepareAndClose(ins) != off {
+			t.Fatal("INSERT not reused with foreign keys off")
 		}
-
-		// Foreign keys on: the cached write is dropped instead of reused,
-		// and new writes are not cached. Reads still are.
 		if _, err := c.Exec("PRAGMA foreign_keys=ON", nil); err != nil {
 			t.Fatal(err)
 		}
-		prepareAndClose(ins)
-		prepareAndClose(del)
-		prepareAndClose(sel)
-		if cacheCount(c, sel) != 1 {
-			t.Fatalf("SELECT should stay cached, got %#v", cacheKeys(c))
+		if prepareAndClose(sel) != read {
+			t.Fatal("SELECT not reused")
 		}
-		if cacheCount(c, ins) != 0 || cacheCount(c, del) != 0 {
-			t.Fatalf("writes should not be cached with foreign keys on, got %#v", cacheKeys(c))
+		on := prepareAndClose(ins)
+		if on == off || prepareAndClose(ins) != on {
+			t.Fatal("expected a new INSERT reused with foreign keys on")
+		}
+		if _, err := c.Exec("BEGIN; PRAGMA defer_foreign_keys=ON", nil); err != nil {
+			t.Fatal(err)
+		}
+		deferred := prepareAndClose(ins)
+		if deferred == on || prepareAndClose(ins) != deferred {
+			t.Fatal("expected a new INSERT reused while checks are deferred")
 		}
 	})
+}
+
+func TestStmtCacheAfterDeferral(t *testing.T) {
+	const pragma = "PRAGMA defer_foreign_keys=ON"
+	const del = "DELETE FROM t WHERE id >= ?"
+	const insert = "INSERT INTO t VALUES (1,NULL),(2,1)"
+	for _, end := range []string{"COMMIT", "ROLLBACK"} {
+		for _, reprepare := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/reprepare=%t", end, reprepare), func(t *testing.T) {
+				c := openStmtCacheConn(t, 8)
+				mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(id INTEGER PRIMARY KEY,p REFERENCES t(id) ON DELETE RESTRICT)")
+				// A cancellable context sends the no-argument PRAGMA through the cache.
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				deferChecks := func() *SQLiteStmt {
+					mustExecConn(t, c, "BEGIN")
+					if _, err := c.ExecContext(ctx, pragma); err != nil {
+						t.Fatal(err)
+					}
+					var stmt *SQLiteStmt
+					if err := c.Raw(func(raw any) error {
+						conn := raw.(*SQLiteConn)
+						if !conn.stmtCacheEnabled {
+							t.Skip("statement cache disabled on this SQLite runtime")
+						}
+						for _, s := range conn.stmtCache {
+							if s.cacheKey == pragma {
+								stmt = s
+							}
+						}
+						return nil
+					}); err != nil {
+						t.Fatal(err)
+					}
+					if stmt == nil {
+						t.Fatal("deferring PRAGMA not cached")
+					}
+					return stmt
+				}
+				var first *SQLiteStmt
+				if reprepare {
+					first = deferChecks()
+					mustExecConn(t, c, "COMMIT")
+					mustExecConn(t, c, del, 0)
+				}
+				mustExecConn(t, c, insert)
+				if next := deferChecks(); reprepare && first != next {
+					t.Fatal("deferring PRAGMA not reused")
+				}
+				mustExecConn(t, c, del, 0)
+				mustExecConn(t, c, end)
+				if end == "COMMIT" {
+					mustExecConn(t, c, insert)
+				}
+				if _, err := c.ExecContext(ctx, del, 0); err == nil || !strings.Contains(err.Error(), "FOREIGN KEY constraint failed") {
+					t.Fatalf("DELETE after %s: got %v, want foreign key failure", end, err)
+				}
+			})
+		}
+	}
+}
+
+func TestStmtCacheWriteSettings(t *testing.T) {
+	for _, tc := range []struct{ setup, setting, want string }{
+		{"PRAGMA ignore_check_constraints=ON; CREATE TABLE t(x CHECK(x<0))", "ignore_check_constraints=OFF", "CHECK constraint failed"},
+		{"PRAGMA recursive_triggers=OFF; CREATE TABLE t(x); CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT RAISE(ABORT,'recursive insert') WHERE new.x=2; INSERT INTO t VALUES(2); END", "recursive_triggers=ON", "recursive insert"},
+	} {
+		for _, how := range []string{"prepare", "explain", "invalid"} {
+			t.Run(tc.setting+"/"+how, func(t *testing.T) {
+				c := openStmtCacheConn(t, 8)
+				mustExecConn(t, c, "PRAGMA foreign_keys=ON; "+tc.setup)
+				const ins = "INSERT INTO t VALUES(?)"
+				mustExecConn(t, c, ins, 1)
+				ctx := context.Background()
+				q := "PrAgMa " + tc.setting
+				switch how {
+				case "prepare":
+					stmt, err := c.PrepareContext(ctx, q)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if err := stmt.Close(); err != nil {
+						t.Fatal(err)
+					}
+				case "explain":
+					mustExecConn(t, c, "EXPLAIN "+q)
+				case "invalid":
+					if _, err := c.PrepareContext(ctx, q+" garbage"); err == nil {
+						t.Fatal("expected syntax error")
+					}
+				}
+				if _, err := c.ExecContext(ctx, ins, 1); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("INSERT: got %v, want %s", err, tc.want)
+				}
+			})
+		}
+	}
+}
+
+func TestStmtCacheWriteLimit(t *testing.T) {
+	for _, open := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rowsOpen=%t", open), func(t *testing.T) {
+			c := openStmtCacheConn(t, 8)
+			mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(x)")
+			const ins = "INSERT INTO t VALUES(?) RETURNING x"
+			ctx := context.Background()
+			rows, err := c.QueryContext(ctx, ins, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			closeRows := func() {
+				if err := rows.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if !open {
+				closeRows()
+			}
+			if err := c.Raw(func(raw any) error {
+				raw.(*SQLiteConn).SetLimit(SQLITE_LIMIT_VARIABLE_NUMBER, 0)
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if open {
+				closeRows()
+			}
+			if _, err := c.ExecContext(ctx, ins, 2); err == nil || !strings.Contains(err.Error(), "too many SQL variables") {
+				t.Fatalf("INSERT: got %v, want too many SQL variables", err)
+			}
+		})
+	}
+}
+
+func TestStmtCacheWriteAuthorizer(t *testing.T) {
+	c := openStmtCacheConn(t, 8)
+	mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(x); BEGIN; PRAGMA defer_foreign_keys=ON")
+	const del = "DELETE FROM t WHERE x=?"
+	mustExecConn(t, c, del, 1)
+	deny := false
+	if err := c.Raw(func(raw any) error {
+		conn := raw.(*SQLiteConn)
+		conn.RegisterAuthorizer(func(op int, _, _, _ string) int {
+			conn.AutoCommit()
+			if op == SQLITE_PRAGMA {
+				t.Error("unexpected PRAGMA")
+			}
+			if op == SQLITE_DELETE && deny {
+				return SQLITE_DENY
+			}
+			return SQLITE_OK
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustExecConn(t, c, del, 2)
+	deny = true
+	if _, err := c.ExecContext(context.Background(), del, 3); err == nil || !strings.Contains(err.Error(), "not authorized") {
+		t.Fatalf("DELETE: got %v, want authorization failure", err)
+	}
 }
 
 func openStmtCacheConn(t *testing.T, cache int) *sql.Conn {
