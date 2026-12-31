@@ -2583,6 +2583,23 @@ func bindText(s *C.sqlite3_stmt, n C.int, v string) C.int {
 	return C._sqlite3_bind_text(s, n, (*C.char)(unsafe.Pointer(unsafe.StringData(v))), C.sqlite3_uint64(len(v)))
 }
 
+// appendTimestamp appends t in the format used to store time values. The format
+// has the zone offset in whole minutes. If the offset of t also has seconds, as
+// it does for old dates and the zero time in most named zones, t is moved to the
+// next whole minute offset, so that the stored value is the same instant. The
+// offset is rounded up because this moves the clock forward: midnight, which is
+// how a plain date is usually written, stays on the same day.
+func appendTimestamp(b []byte, t time.Time) []byte {
+	format := SQLiteTimestampFormats[0]
+	if name, offset := t.Zone(); offset%60 != 0 && strings.HasSuffix(format, "07:00") {
+		if offset > 0 {
+			offset += 60
+		}
+		t = t.In(time.FixedZone(name, offset-offset%60))
+	}
+	return t.AppendFormat(b, format)
+}
+
 func bindValue(s *C.sqlite3_stmt, n C.int, value driver.Value) C.int {
 	switch v := value.(type) {
 	case nil:
@@ -2609,7 +2626,7 @@ func bindValue(s *C.sqlite3_stmt, n C.int, value driver.Value) C.int {
 		return C._sqlite3_bind_blob(s, n, unsafe.Pointer(&v[0]), C.sqlite3_uint64(ln))
 	case time.Time:
 		var buf [64]byte
-		b := v.AppendFormat(buf[:0], SQLiteTimestampFormats[0])
+		b := appendTimestamp(buf[:0], v)
 		if len(b) == 0 {
 			return C._sqlite3_bind_text(s, n, (*C.char)(unsafe.Pointer(&placeHolder[0])), C.sqlite3_uint64(0))
 		}
@@ -2844,7 +2861,7 @@ func (s *SQLiteStmt) marshalFusedArgs(args []driver.NamedValue, cargs []C.sqlite
 		case time.Time:
 			var tmp [64]byte
 			a.typ = C.SQLITE_TEXT
-			putBytes(a, v.AppendFormat(tmp[:0], SQLiteTimestampFormats[0]))
+			putBytes(a, appendTimestamp(tmp[:0], v))
 		default:
 			return false
 		}
