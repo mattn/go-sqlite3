@@ -1957,9 +1957,9 @@ func (d *SQLiteDriver) Open(dsn string) (driver.Conn, error) {
 
 	exec := func(s string) error {
 		cs := C.CString(s)
-		rv := C.sqlite3_exec(db, cs, nil, nil, nil)
-		C.free(unsafe.Pointer(cs))
-		if rv != C.SQLITE_OK {
+		defer C.free(unsafe.Pointer(cs))
+		conn.noteSettings(cs)
+		if C.sqlite3_exec(db, cs, nil, nil, nil) != C.SQLITE_OK {
 			return lastError(db)
 		}
 		return nil

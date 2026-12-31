@@ -309,6 +309,40 @@ func TestStmtCacheInTransaction(t *testing.T) {
 	}
 }
 
+func TestStmtCacheDeferForeignKeysDSN(t *testing.T) {
+	for _, key := range []string{"_defer_fk", "_defer_foreign_keys"} {
+		t.Run(key, func(t *testing.T) {
+			// Seed the database before opening the connection whose first commit resets deferral.
+			path := "file:" + key + "?mode=memory&cache=shared"
+			seed, err := sql.Open("sqlite3", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer seed.Close()
+			const insert = "INSERT INTO t VALUES (1, NULL), (2, 1)"
+			if _, err := seed.Exec("CREATE TABLE t(id INTEGER PRIMARY KEY, p REFERENCES t(id) ON DELETE RESTRICT); " + insert); err != nil {
+				t.Fatal(err)
+			}
+			db, err := sql.Open("sqlite3", path+"&_stmt_cache_size=8&_fk=on&"+key+"=on")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			c, err := db.Conn(context.Background())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			const del = "DELETE FROM t WHERE id >= ?"
+			mustExecConn(t, c, del, 0)
+			mustExecConn(t, c, insert)
+			if _, err := c.ExecContext(context.Background(), del, 0); err == nil || !strings.Contains(err.Error(), "FOREIGN KEY constraint failed") {
+				t.Fatalf("second DELETE error = %v, want FOREIGN KEY constraint failed", err)
+			}
+		})
+	}
+}
+
 // TestStmtCacheForeignKeys verifies that turning the statement cache on does
 // not let a write skip a foreign key check (issue #1478). SQLite compiles
 // foreign_keys and defer_foreign_keys into a write statement at prepare time
