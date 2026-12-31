@@ -2407,7 +2407,7 @@ func sqlTail(query, tail *C.char) (string, int) {
 // SQLite does not expire deferred writes when checks reset at transaction end.
 func (c *SQLiteConn) foreignKeyMode() C.int {
 	// A callback may hold SQLite's mutex while RegisterAuthorizer waits for it.
-	if !c.authorizerMu.TryLock() {
+	if !c.stmtCacheEnabled || !c.authorizerMu.TryLock() {
 		return 0
 	}
 	hasAuthorizer := c.authorizerHandle != nil

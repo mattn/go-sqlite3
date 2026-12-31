@@ -9,9 +9,29 @@ package sqlite3
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestStmtCacheDisabledAfterFailedLoadExtension(t *testing.T) {
+	c := openStmtCacheConn(t, 0)
+	if err := c.Raw(func(raw any) error {
+		conn := raw.(*SQLiteConn)
+		if err := conn.LoadExtension(filepath.Join(t.TempDir(), "missing"), ""); err == nil {
+			t.Fatal("loaded a missing extension")
+		}
+		return conn.SetTrace(&TraceConfig{EventMask: TraceStmt, Callback: func(info TraceInfo) int {
+			if info.StmtOrTrigger == "PRAGMA defer_foreign_keys" {
+				t.Error("unexpected deferral query with statement cache disabled")
+			}
+			return 0
+		}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	mustExecConn(t, c, "SELECT ?", 1)
+}
 
 func TestStmtCacheWriteTrace(t *testing.T) {
 	const ins = "INSERT INTO t VALUES(?)"
