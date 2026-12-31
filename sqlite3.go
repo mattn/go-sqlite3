@@ -747,7 +747,12 @@ func (ai *aggInfo) agg(ctx *C.sqlite3_context) (int64, reflect.Value, error) {
 		ai.next++
 		ai.active[*aggIdx] = ret[0]
 	}
-	return *aggIdx, ai.active[*aggIdx], nil
+	agg, ok := ai.active[*aggIdx]
+	if !ok {
+		// SQLite calls xFinal even when the constructor failed in xStep.
+		return 0, reflect.Value{}, errors.New("aggregator was not constructed")
+	}
+	return *aggIdx, agg, nil
 }
 
 func (ai *aggInfo) Step(ctx *C.sqlite3_context, argv []*C.sqlite3_value) {

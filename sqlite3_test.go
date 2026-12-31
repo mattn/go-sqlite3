@@ -13,6 +13,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
 	"io/ioutil"
 	"math/rand"
 	"net/url"
@@ -1730,6 +1731,114 @@ func TestAggregatorRegistration(t *testing.T) {
 		if ret != test.sum {
 			t.Fatalf("Custom sum returned wrong value, got %d, want %d", ret, test.sum)
 		}
+	}
+}
+
+func TestAggregatorConstructorError(t *testing.T) {
+	errConstructor := errors.New("constructor failed")
+	tests := []struct {
+		name        string
+		constructor func(call int) (*sumAggregator, error)
+		query       string
+		wantErr     string
+		wantCalls   int
+	}{
+		{
+			name:        "error",
+			constructor: func(int) (*sumAggregator, error) { return nil, errConstructor },
+			query:       "select agg(x) from foo",
+			wantErr:     "constructor failed",
+			wantCalls:   1,
+		},
+		{
+			name:        "error without rows",
+			constructor: func(int) (*sumAggregator, error) { return nil, errConstructor },
+			query:       "select agg(x) from foo where false",
+			wantErr:     "constructor failed",
+			wantCalls:   1,
+		},
+		{
+			name: "error in a later group",
+			constructor: func(call int) (*sumAggregator, error) {
+				if call == 2 {
+					return nil, errConstructor
+				}
+				return new(sumAggregator), nil
+			},
+			query:     "select agg(x) from foo group by x",
+			wantErr:   "constructor failed",
+			wantCalls: 2,
+		},
+		{
+			name:        "nil state",
+			constructor: func(int) (*sumAggregator, error) { return nil, nil },
+			query:       "select agg(x) from foo",
+			wantErr:     "aggregator constructor returned nil state",
+			wantCalls:   1,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			conn, err := (&SQLiteDriver{}).Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			c := conn.(*SQLiteConn)
+
+			calls := 0
+			constructor := func() (*sumAggregator, error) {
+				calls++
+				return test.constructor(calls)
+			}
+			if err := c.RegisterAggregator("agg", constructor, true); err != nil {
+				t.Fatal(err)
+			}
+			customSum := func() *sumAggregator { return new(sumAggregator) }
+			if err := c.RegisterAggregator("customSum", customSum, true); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := c.Exec("create table foo (x integer); insert into foo values (1), (2), (3)", nil); err != nil {
+				t.Fatal(err)
+			}
+
+			if _, err := queryAll(c, test.query); err == nil || err.Error() != test.wantErr {
+				t.Errorf("got error %v, want %q", err, test.wantErr)
+			}
+			if calls != test.wantCalls {
+				t.Errorf("constructor called %d times, want %d", calls, test.wantCalls)
+			}
+
+			// The connection stays usable.
+			got, err := queryAll(c, "select customSum(x) from foo")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := []driver.Value{int64(6)}; !reflect.DeepEqual(got, want) {
+				t.Errorf("got %v, want %v", got, want)
+			}
+		})
+	}
+}
+
+// queryAll returns the first column of every row.
+func queryAll(c *SQLiteConn, query string) ([]driver.Value, error) {
+	rows, err := c.Query(query, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var got []driver.Value
+	dest := make([]driver.Value, len(rows.Columns()))
+	for {
+		err := rows.Next(dest)
+		if err == io.EOF {
+			return got, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		got = append(got, dest[0])
 	}
 }
 
