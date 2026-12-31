@@ -3295,6 +3295,47 @@ func TestConnMethodsDuringClose(t *testing.T) {
 	}
 }
 
+// PRAGMA incremental_vacuum frees one page each time it is stepped.
+func TestExecRunsStatementToCompletion(t *testing.T) {
+	db, err := sql.Open("sqlite3", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+
+	exec := func(query string) {
+		if _, err := db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec("PRAGMA auto_vacuum = incremental")
+	exec("CREATE TABLE t (b BLOB)")
+	stmt, err := db.Prepare("PRAGMA incremental_vacuum")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stmt.Close()
+
+	for i, vacuum := range []func() (sql.Result, error){
+		func() (sql.Result, error) { return db.Exec("PRAGMA incremental_vacuum") },
+		func() (sql.Result, error) { return stmt.Exec() },
+	} {
+		exec("INSERT INTO t VALUES (zeroblob(100000))")
+		exec("DELETE FROM t")
+		if _, err := vacuum(); err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		if err := db.QueryRow("PRAGMA freelist_count").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		if n != 0 {
+			t.Errorf("run %d: %d free pages left, want 0", i, n)
+		}
+	}
+}
+
 func TestExecReturningCommitError(t *testing.T) {
 	if _, n, _ := Version(); n < 3035000 {
 		t.Skip("RETURNING needs SQLite 3.35.0")

@@ -202,15 +202,26 @@ _sqlite3_prepare_v2_internal(sqlite3 *db, const char *zSql, int nBytes, sqlite3_
 }
 #endif
 
-// Step and reset a statement for Exec, then read rowid and changes.
+// Step a statement past all its rows, as sqlite3_exec does. Some statements do
+// their work one row at a time (PRAGMA incremental_vacuum frees a page per step).
+static int
+_sqlite3_step_to_end(sqlite3_stmt* stmt)
+{
+  int rv;
+  do {
+    rv = _sqlite3_step_internal(stmt);
+  } while (rv == SQLITE_ROW);
+  return rv;
+}
+
+// Run and reset a statement for Exec, then read rowid and changes.
 // Resetting on the success path commits an autocommit/implicit transaction
-// promptly (#912) and updates sqlite3_changes() for statements that stop at
-// SQLITE_ROW (such as INSERT/UPDATE/DELETE ... RETURNING).
+// promptly (#912).
 static int
 _sqlite3_step_row_internal(sqlite3_stmt* stmt, long long* rowid, long long* changes)
 {
-  int rv = _sqlite3_step_internal(stmt);
-  if (rv != SQLITE_ROW && rv != SQLITE_OK && rv != SQLITE_DONE) {
+  int rv = _sqlite3_step_to_end(stmt);
+  if (rv != SQLITE_OK && rv != SQLITE_DONE) {
     return rv;
   }
   rv = sqlite3_reset(stmt);
@@ -251,12 +262,10 @@ _sqlite3_exec_no_args(sqlite3* db, const char* zSql, int nBytes, long long* rowi
     *pzTail = 0;
     return SQLITE_OK;
   }
-  rv = _sqlite3_step_internal(stmt);
-  // Finalize before reading rowid/changes and propagate any finalize error:
-  // statements that stop at SQLITE_ROW (such as ... RETURNING) do not commit
-  // or update sqlite3_changes() until the statement is finalized.
+  rv = _sqlite3_step_to_end(stmt);
+  // Finalize before reading rowid/changes and propagate any finalize error.
   int frv = sqlite3_finalize(stmt);
-  if (rv == SQLITE_OK || rv == SQLITE_ROW || rv == SQLITE_DONE) {
+  if (rv == SQLITE_OK || rv == SQLITE_DONE) {
     if (frv != SQLITE_OK) {
       rv = frv;
     } else {
@@ -1273,7 +1282,7 @@ func (c *SQLiteConn) execNoArgs(query string) (driver.Result, error) {
 		next, consumed := sqlTail(pquery, tail)
 		C.free(unsafe.Pointer(pquery))
 		c.raiseCallbackPanic()
-		if rv != C.SQLITE_ROW && rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
+		if rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
 			// The C helper only clears the tail on a prepare error.
 			if prepareFailed {
 				return nil, offsetSQLError(c.lastPrepareError(), sqlOffset)
@@ -2937,7 +2946,7 @@ func (s *SQLiteStmt) execSync(args []driver.NamedValue) (driver.Result, error) {
 	var rowid, changes C.longlong
 	rv := C._sqlite3_step_row_internal(s.s, &rowid, &changes)
 	s.c.raiseCallbackPanic()
-	if rv != C.SQLITE_ROW && rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
+	if rv != C.SQLITE_OK && rv != C.SQLITE_DONE {
 		err := s.c.lastError()
 		C._sqlite3_reset_clear(s.s)
 		return nil, err
