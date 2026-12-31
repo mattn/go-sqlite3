@@ -3378,6 +3378,12 @@ func (rc *SQLiteRows) readStepResult(dest []driver.Value, rv C.int, filled bool)
 				var t time.Time
 				s = strings.TrimSuffix(s, "Z")
 				for _, format := range SQLiteTimestampFormats {
+					// Date-only values cannot fill the time portion of these
+					// layouts. Keep trying custom formats in their original order.
+					if len(s) == len(time.DateOnly) && (strings.HasPrefix(format, time.DateOnly+" 15:04") ||
+						strings.HasPrefix(format, time.DateOnly+"T15:04")) {
+						continue
+					}
 					if timeVal, err = time.ParseInLocation(format, s, time.UTC); err == nil {
 						t = timeVal
 						break
