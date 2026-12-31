@@ -2532,6 +2532,8 @@ func TestQueryTrailingCommentOrSemicolon(t *testing.T) {
 		"SELECT ?; -- trailing comment",
 		"SELECT ?; /* end */",
 		"SELECT ?;;",
+		"SELECT ?;; \v;",
+		"SELECT ?; -- comment\n\v;",
 		"SELECT ?; /* ; */ ; -- last",
 		"SELECT ? - 1; /* comment */ SELECT 42",
 		"SELECT 1; -- first\n SELECT ?; -- last",
@@ -2543,6 +2545,9 @@ func TestQueryTrailingCommentOrSemicolon(t *testing.T) {
 		} else if got != 42 {
 			t.Errorf("QueryRow(%q): got %d, want 42", q, got)
 		}
+	}
+	if err := db.QueryRow("SELECT 42;;\v;").Err(); err == nil {
+		t.Error("expected a syntax error for a vertical tab starting a token")
 	}
 	if err := db.QueryRow("SELECT 42; /*").Err(); err == nil {
 		t.Error("expected a syntax error for a bare /*")

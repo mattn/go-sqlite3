@@ -1300,12 +1300,19 @@ func (c *SQLiteConn) Query(query string, args []driver.Value) (driver.Rows, erro
 // run prepare-time PRAGMAs before closing the current rows.
 func emptyQueryTail(tail string) bool {
 	for {
-		tail = strings.TrimLeft(tail, "; \t\n\r\f")
+		tail = strings.TrimLeft(tail, ";")
 		switch {
 		case tail == "":
 			return true
+		case strings.IndexByte(" \t\n\r\f", tail[0]) >= 0:
+			// SQLite accepts vertical tabs only inside a whitespace token.
+			tail = strings.TrimLeft(tail, " \t\n\r\f\v")
 		case strings.HasPrefix(tail, "--"):
-			_, tail, _ = strings.Cut(tail, "\n")
+			i := strings.IndexByte(tail, '\n')
+			if i < 0 {
+				return true
+			}
+			tail = tail[i:] // The newline starts a whitespace token.
 		// SQLite tokenizes a bare "/*" as a slash, not a comment.
 		case len(tail) > 2 && strings.HasPrefix(tail, "/*"):
 			_, tail, _ = strings.Cut(tail[2:], "*/")
