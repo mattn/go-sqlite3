@@ -657,8 +657,9 @@ type SQLiteConn struct {
 	// only field safe to read without the lock.
 	stmtCache        []*SQLiteStmt
 	stmtCacheEnabled bool
-	// settings counts changes that may not expire prepared writes.
-	settings uint
+	// settings counts changes that may not expire prepared writes. It is
+	// atomic because RegisterAuthorizer may run during a prepare.
+	settings atomic.Uint64
 	// mayDefer is set once any SQL that can defer foreign key checks is
 	// prepared. SQLite may recompile it unseen, so it is never cleared.
 	mayDefer bool
@@ -683,8 +684,8 @@ type SQLiteStmt struct {
 	cacheKey    string
 	// cachedWrite marks a write reusable only while foreign keys stay off.
 	cachedWrite bool
-	fkeyMode    C.int // 3 for immediate checks, 4 for deferred checks, otherwise 0
-	settings    uint  // c.settings when a write with fkeyMode was prepared
+	fkeyMode    C.int  // 3 for immediate checks, 4 for deferred checks, otherwise 0
+	settings    uint64 // c.settings when a write with fkeyMode was prepared
 	metadata    *sqliteStmtMetadata
 	// repreps is the statement's cumulative re-prepare count observed
 	// at the last eager first step; a change means SQLite re-prepared
@@ -987,9 +988,9 @@ func (c *SQLiteConn) RegisterAuthorizer(callback func(int, string, string, strin
 		deleteHandle(handle)
 		return
 	}
-	// SQLite no longer uses the previous callback after replacing it.
-	deleteHandle(c.authorizerHandle)
+	deleteHandle(c.authorizerHandle) // SQLite no longer uses it.
 	c.authorizerHandle = handle
+	c.settings.Add(1) // Older SQLite doesn't expire statements on removal.
 }
 
 // RegisterFunc makes a Go function available as a SQLite function.
@@ -1068,7 +1069,7 @@ func (c *SQLiteConn) RegisterFunc(name string, impl any, pure bool) error {
 	if rv != C.SQLITE_OK {
 		return c.lastError()
 	}
-	c.settings++
+	c.settings.Add(1)
 	return nil
 }
 
@@ -1201,7 +1202,7 @@ func (c *SQLiteConn) RegisterAggregator(name string, impl any, pure bool) error 
 	if rv != C.SQLITE_OK {
 		return c.lastError()
 	}
-	c.settings++
+	c.settings.Add(1)
 	return nil
 }
 
@@ -2368,7 +2369,7 @@ func (c *SQLiteConn) noteSettings(query *C.char) {
 		return
 	}
 	if pragma := C._sqlite3_mentions_pragma(query); pragma != 0 {
-		c.settings++
+		c.settings.Add(1)
 		c.mayDefer = c.mayDefer || pragma == 2
 	}
 }
@@ -2428,14 +2429,14 @@ func (c *SQLiteConn) foreignKeyMode() C.int {
 func (c *SQLiteConn) prepareWithCache(ctx context.Context, query string) (driver.Stmt, error) {
 	if stmt := c.takeCachedStmt(query); stmt != nil {
 		// The deferral PRAGMA can run a trace callback that changes settings.
-		if stmt.fkeyMode == 0 || stmt.settings == c.settings &&
-			C._sqlite3_fkey_write_current(c.db, stmt.s, stmt.fkeyMode) != 0 && stmt.settings == c.settings {
+		if stmt.fkeyMode == 0 || stmt.settings == c.settings.Load() &&
+			C._sqlite3_fkey_write_current(c.db, stmt.s, stmt.fkeyMode) != 0 && stmt.settings == c.settings.Load() {
 			return stmt, nil
 		}
 		stmt.cacheKey = "" // finalize instead of caching again
 		stmt.Close()
 	}
-	settings := c.settings
+	settings := c.settings.Load()
 	stmt, err := c.prepare(ctx, query)
 	if err != nil {
 		return nil, err
@@ -2539,7 +2540,7 @@ func (c *SQLiteConn) SetLimit(id int, newVal int) int {
 	if !c.dbConnOpen() {
 		return -1
 	}
-	c.settings++
+	c.settings.Add(1)
 	return int(C._sqlite3_limit(c.db, C.int(id), C.int(newVal)))
 }
 

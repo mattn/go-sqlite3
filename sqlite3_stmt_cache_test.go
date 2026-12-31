@@ -578,6 +578,34 @@ func TestStmtCacheWriteAuthorizer(t *testing.T) {
 	}
 }
 
+func TestStmtCacheWriteAuthorizerRemovedDuringPrepare(t *testing.T) {
+	c := openStmtCacheConn(t, 8)
+	mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE src(x); INSERT INTO src VALUES(42); CREATE TABLE dst(x)")
+	if err := c.Raw(func(raw any) error {
+		conn := raw.(*SQLiteConn)
+		conn.RegisterAuthorizer(func(op int, table, column, _ string) int {
+			if op == SQLITE_READ && table == "src" && column == "x" {
+				conn.RegisterAuthorizer(nil)
+				return SQLITE_IGNORE
+			}
+			return SQLITE_OK
+		})
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	const ins = "INSERT INTO dst SELECT x FROM src WHERE rowid=?"
+	mustExecConn(t, c, ins, 1)
+	mustExecConn(t, c, ins, 1)
+	var first, second sql.NullInt64
+	if err := c.QueryRowContext(context.Background(), "SELECT a.x, b.x FROM dst a, dst b WHERE a.rowid=1 AND b.rowid=2").Scan(&first, &second); err != nil {
+		t.Fatal(err)
+	}
+	if first.Valid || !second.Valid || second.Int64 != 42 {
+		t.Fatalf("INSERTs stored %v and %v, want NULL and 42", first, second)
+	}
+}
+
 func openStmtCacheConn(t *testing.T, cache int) *sql.Conn {
 	t.Helper()
 	db, err := sql.Open("sqlite3", fmt.Sprintf(":memory:?_stmt_cache_size=%d", cache))
