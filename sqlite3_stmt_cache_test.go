@@ -435,8 +435,8 @@ func TestStmtCacheForeignKeys(t *testing.T) {
 			t.Fatal(err)
 		}
 		deferred := prepareAndClose(ins)
-		if prepareAndClose(ins) != deferred {
-			t.Fatal("INSERT not reused while checks are deferred")
+		if prepareAndClose(ins) == deferred {
+			t.Fatal("INSERT reused while checks are deferred")
 		}
 	})
 

@@ -15,16 +15,12 @@ import (
 
 func TestStmtCacheWriteTrace(t *testing.T) {
 	const ins = "INSERT INTO t VALUES(?)"
-	for _, mode := range []string{"immediate", "prepare", "reuse"} {
+	for _, mode := range []string{"immediate", "prepare"} {
 		t.Run(mode, func(t *testing.T) {
 			c := openStmtCacheConn(t, 8)
 			mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(x)")
-			switch mode {
-			case "prepare":
+			if mode == "prepare" {
 				mustExecConn(t, c, "PRAGMA defer_foreign_keys=OFF")
-			case "reuse":
-				mustExecConn(t, c, "BEGIN; PRAGMA defer_foreign_keys=ON")
-				mustExecConn(t, c, ins, 1)
 			}
 			probes := 0
 			if err := c.Raw(func(raw any) error {
@@ -44,9 +40,7 @@ func TestStmtCacheWriteTrace(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			if mode != "reuse" {
-				mustExecConn(t, c, ins, 1)
-			}
+			mustExecConn(t, c, ins, 1)
 			if mode == "immediate" {
 				mustExecConn(t, c, ins, 2)
 				if probes != 0 {
@@ -58,5 +52,35 @@ func TestStmtCacheWriteTrace(t *testing.T) {
 				t.Fatalf("probes=%d, INSERT: got %v, want too many SQL variables", probes, err)
 			}
 		})
+	}
+}
+
+func TestStmtCacheCommitDuringDeferralProbe(t *testing.T) {
+	c := openStmtCacheConn(t, 8)
+	mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(id INTEGER PRIMARY KEY,p REFERENCES t(id) ON DELETE RESTRICT)")
+	mustExecConn(t, c, "BEGIN; PRAGMA defer_foreign_keys=ON")
+	const del = "DELETE FROM t WHERE id >= ?"
+	mustExecConn(t, c, del, 0)
+	mustExecConn(t, c, "INSERT INTO t VALUES(1,NULL),(2,1)")
+	committed := false
+	if err := c.Raw(func(raw any) error {
+		conn := raw.(*SQLiteConn)
+		if !conn.stmtCacheEnabled {
+			t.Skip("statement cache disabled on this SQLite runtime")
+		}
+		return conn.SetTrace(&TraceConfig{EventMask: TraceStmt, Callback: func(info TraceInfo) int {
+			if !committed && info.StmtOrTrigger == "PRAGMA defer_foreign_keys" {
+				committed = true
+				if _, err := conn.Exec("COMMIT", nil); err != nil {
+					t.Error(err)
+				}
+			}
+			return 0
+		}})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ExecContext(context.Background(), del, 0); !committed || err == nil || !strings.Contains(err.Error(), "FOREIGN KEY constraint failed") {
+		t.Fatalf("committed=%t, DELETE: got %v, want foreign key failure", committed, err)
 	}
 }
