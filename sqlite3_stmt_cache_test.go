@@ -502,7 +502,7 @@ func TestStmtCacheWriteSettings(t *testing.T) {
 	t.Run("limit while rows are open", func(t *testing.T) {
 		c := openStmtCacheConn(t, 8)
 		mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(x)")
-		const ins = "INSERT INTO t VALUES(?) RETURNING x"
+		const ins = "INSERT INTO t VALUES(?)"
 		rows, err := c.QueryContext(ctx, ins, 1)
 		if err != nil {
 			t.Fatal(err)

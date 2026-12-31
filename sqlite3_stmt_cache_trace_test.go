@@ -29,6 +29,9 @@ func TestStmtCacheWriteTrace(t *testing.T) {
 			probes := 0
 			if err := c.Raw(func(raw any) error {
 				conn := raw.(*SQLiteConn)
+				if mode != "immediate" && !conn.stmtCacheEnabled {
+					t.Skip("statement cache disabled on this SQLite runtime")
+				}
 				return conn.SetTrace(&TraceConfig{EventMask: TraceStmt, Callback: func(info TraceInfo) int {
 					if info.StmtOrTrigger == "PRAGMA defer_foreign_keys" {
 						probes++
