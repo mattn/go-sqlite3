@@ -78,7 +78,12 @@ type TraceConfig struct {
 
 func fillDBError(dbErr *Error, db *C.sqlite3) {
 	// See SQLiteConn.lastError(), in file 'sqlite3.go' at the time of writing (Sept 5, 2016)
-	dbErr.Code = ErrNo(C.sqlite3_errcode(db))
+	rv := C.sqlite3_errcode(db)
+	if rv == C.SQLITE_ROW || rv == C.SQLITE_DONE {
+		// The last step succeeded; these codes are not errors.
+		return
+	}
+	dbErr.Code = ErrNo(rv)
 	dbErr.ExtendedCode = ErrNoExtended(C.sqlite3_extended_errcode(db))
 	dbErr.err = C.GoString(C.sqlite3_errmsg(db))
 }
