@@ -2432,6 +2432,8 @@ func (c *SQLiteConn) prepareWithCache(ctx context.Context, query string) (driver
 		stmt.Close()
 	}
 	settings := c.settings.Load()
+	// A trace callback can commit and begin another transaction during the probe.
+	mode := c.foreignKeyMode()
 	stmt, err := c.prepare(ctx, query)
 	if err != nil {
 		return nil, err
@@ -2442,13 +2444,8 @@ func (c *SQLiteConn) prepareWithCache(ctx context.Context, query string) (driver
 		case 1, 2:
 			ss.cacheKey, ss.cachedWrite = query, kind == 2
 		case 3:
-			inTx := c.mayDefer && !c.AutoCommit()
-			if mode := c.foreignKeyMode(); mode != 0 {
+			if mode != 0 {
 				ss.cacheKey, ss.fkeyMode, ss.settings = query, mode, settings
-			} else if inTx && c.AutoCommit() {
-				// A trace callback ended the transaction during the deferral probe.
-				ss.Close()
-				return c.prepare(ctx, query)
 			}
 		}
 	}

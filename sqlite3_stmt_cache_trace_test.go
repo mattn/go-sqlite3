@@ -40,15 +40,15 @@ func TestStmtCacheWriteTrace(t *testing.T) {
 			}); err != nil {
 				t.Fatal(err)
 			}
-			mustExecConn(t, c, ins, 1)
 			if mode == "immediate" {
+				mustExecConn(t, c, ins, 1)
 				mustExecConn(t, c, ins, 2)
 				if probes != 0 {
 					t.Fatalf("got %d deferral queries, want 0", probes)
 				}
 				return
 			}
-			if _, err := c.ExecContext(context.Background(), ins, 2); probes == 0 || err == nil || !strings.Contains(err.Error(), "too many SQL variables") {
+			if _, err := c.ExecContext(context.Background(), ins, 1); probes == 0 || err == nil || !strings.Contains(err.Error(), "too many SQL variables") {
 				t.Fatalf("probes=%d, INSERT: got %v, want too many SQL variables", probes, err)
 			}
 		})
@@ -56,6 +56,12 @@ func TestStmtCacheWriteTrace(t *testing.T) {
 }
 
 func TestStmtCacheCommitDuringDeferralProbe(t *testing.T) {
+	for _, sql := range []string{"COMMIT", "COMMIT; BEGIN"} {
+		t.Run(sql, func(t *testing.T) { testCommitDuringDeferralProbe(t, sql) })
+	}
+}
+
+func testCommitDuringDeferralProbe(t *testing.T, sql string) {
 	c := openStmtCacheConn(t, 8)
 	mustExecConn(t, c, "PRAGMA foreign_keys=ON; CREATE TABLE t(id INTEGER PRIMARY KEY,p REFERENCES t(id) ON DELETE RESTRICT)")
 	mustExecConn(t, c, "BEGIN; PRAGMA defer_foreign_keys=ON")
@@ -71,7 +77,7 @@ func TestStmtCacheCommitDuringDeferralProbe(t *testing.T) {
 		return conn.SetTrace(&TraceConfig{EventMask: TraceStmt, Callback: func(info TraceInfo) int {
 			if !committed && info.StmtOrTrigger == "PRAGMA defer_foreign_keys" {
 				committed = true
-				if _, err := conn.Exec("COMMIT", nil); err != nil {
+				if _, err := conn.Exec(sql, nil); err != nil {
 					t.Error(err)
 				}
 			}
