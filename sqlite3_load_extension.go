@@ -74,6 +74,8 @@ func (c *SQLiteConn) loadExtension(lib string, entry *string) error {
 	}
 
 	var errMsg *C.char
+	c.settings.Add(1)
+	c.mayDefer = true // Extension initialization can set defer_foreign_keys.
 	rv := C.sqlite3_load_extension(c.db, clib, centry, &errMsg)
 	if rv != C.SQLITE_OK {
 		err := errors.New(C.GoString(errMsg))
