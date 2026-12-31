@@ -14,6 +14,11 @@ import (
 
 var errorMsg = errors.New("Binary was compiled with 'CGO_ENABLED=0', go-sqlite3 requires cgo to work. This is a stub")
 
+const (
+	SQLITE_DETERMINISTIC = 0x800
+	SQLITE_DIRECTONLY    = 0x80000
+)
+
 type (
 	SQLiteDriver struct {
 		Extensions  []string
@@ -24,9 +29,11 @@ type (
 
 func (SQLiteDriver) Open(s string) (driver.Conn, error)                        { return nil, errorMsg }
 func (c *SQLiteConn) RegisterAggregator(string, any, bool) error               { return errorMsg }
+func (c *SQLiteConn) RegisterAggregatorWithFlags(string, any, int) error       { return errorMsg }
 func (c *SQLiteConn) RegisterAuthorizer(func(int, string, string, string) int) {}
 func (c *SQLiteConn) RegisterCollation(string, func(string, string) int) error { return errorMsg }
 func (c *SQLiteConn) RegisterCommitHook(func() int)                            {}
 func (c *SQLiteConn) RegisterFunc(string, any, bool) error                     { return errorMsg }
+func (c *SQLiteConn) RegisterFuncWithFlags(string, any, int) error             { return errorMsg }
 func (c *SQLiteConn) RegisterRollbackHook(func())                              {}
 func (c *SQLiteConn) RegisterUpdateHook(func(int, string, string, int64))      {}
