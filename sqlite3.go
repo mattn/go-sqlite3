@@ -2405,10 +2405,13 @@ func sqlTail(query, tail *C.char) (string, int) {
 }
 
 func (c *SQLiteConn) foreignKeyMode() C.int {
-	// An authorizer may change its answer, so ask it every time.
-	c.authorizerMu.Lock()
+	// A callback may hold SQLite's mutex while RegisterAuthorizer waits for it.
+	if !c.authorizerMu.TryLock() {
+		return 0
+	}
 	hasAuthorizer := c.authorizerHandle != nil
 	c.authorizerMu.Unlock()
+	// An authorizer may change its answer, so ask it every time.
 	if hasAuthorizer {
 		return 0
 	}
