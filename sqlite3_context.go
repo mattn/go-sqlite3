@@ -46,13 +46,18 @@ func (c *SQLiteContext) ResultBool(b bool) {
 }
 
 // ResultBlob sets the result of an SQL function.
+// A nil slice results in NULL, an empty non-nil slice in a zero-length BLOB.
 // See: sqlite3_result_blob, http://sqlite.org/c3ref/result_blob.html
 func (c *SQLiteContext) ResultBlob(b []byte) {
 	if i64 && len(b) > math.MaxInt32 {
 		C.sqlite3_result_error_toobig((*C.sqlite3_context)(c))
 		return
 	}
-	var p *byte
+	if b == nil {
+		c.ResultNull()
+		return
+	}
+	p := &placeHolder[0]
 	if len(b) > 0 {
 		p = &b[0]
 	}
