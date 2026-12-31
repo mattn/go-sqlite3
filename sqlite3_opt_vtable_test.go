@@ -619,3 +619,31 @@ func TestCreateModuleEponymousOnly(t *testing.T) {
 		t.Logf("couldn't drop virtual table: %v", err)
 	}
 }
+
+func TestVTabEmptyBlob(t *testing.T) {
+	sql.Register("sqlite3_TestVTabEmptyBlob", &SQLiteDriver{
+		ConnectHook: func(conn *SQLiteConn) error {
+			return conn.CreateModule("updatetest", &vtabUpdateModule{t, make(map[string]*vtabUpdateTable)})
+		},
+	})
+	db, err := sql.Open("sqlite3_TestVTabEmptyBlob", ":memory:")
+	if err != nil {
+		t.Fatalf("could not open db: %v", err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+
+	if _, err := db.Exec(`CREATE VIRTUAL TABLE vt USING updatetest(a BLOB, b BLOB)`); err != nil {
+		t.Fatalf("could not create virtual table: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO vt (a, b) VALUES (x'', NULL)`); err != nil {
+		t.Fatalf("could not insert: %v", err)
+	}
+	var a, b string
+	if err := db.QueryRow(`SELECT typeof(a), typeof(b) FROM vt`).Scan(&a, &b); err != nil {
+		t.Fatalf("could not query: %v", err)
+	}
+	if a != "blob" || b != "null" {
+		t.Errorf("got types %s and %s, want blob and null", a, b)
+	}
+}
