@@ -24,6 +24,7 @@ package sqlite3
 #cgo openbsd CFLAGS: -I/usr/local/include
 #cgo openbsd LDFLAGS: -L/usr/local/lib
 #cgo freebsd LDFLAGS: -lm
+#cgo linux CFLAGS: -DHAVE_FDATASYNC=1
 #ifndef USE_LIBSQLITE3
 #include "sqlite3-binding.h"
 #else
